@@ -1,0 +1,369 @@
+<p align="center">
+  <img src="docs/icon.svg" width="112" height="112" alt="Gemini Hands 图标：海军蓝底上的金色手和星星">
+</p>
+
+<h1 align="center">Gemini Hands</h1>
+
+<p align="center">
+  <a href="./README.md">English</a> · <a href="./README.zh.md">简体中文</a>
+</p>
+
+<p align="center">
+  给<strong>网页版 Gemini</strong> 和本机 Gemini 应用用的本地 MCP。<br>
+  服务跑在你电脑上，让 Gemini 能读文件、搜代码、跑命令。
+</p>
+
+<p align="center"><img src="docs/architecture.svg" alt="网页版 Gemini 经 HTTPS 连到这台电脑。Gemini Hands 在本机监听，并操作文件和命令。"></p>
+
+- 只监听本机端口。网页版 Gemini 经 **Tailscale Funnel**、**Cloudflare** 隧道或你自己的 HTTPS 反代进来
+- 工具名和 PascalCase 参数沿用 Antigravity / 原版 agy（`Path`、`CommandLine`、`Confirm`）
+- HTTP 提供 Streamable MCP（`/mcp`）和 OAuth；本机子进程可用 `stdio`，不必先配置
+- 同一台机器只跑一份 HTTP。破坏性命令默认拒绝，直到 `Confirm`。会话会认领写过的路径
+- 界面语言默认 **English**；设置页或 `language=zh` 可改成中文
+
+仓库：<https://github.com/luckfu/gemini-hands>。旁边的 Node 项目 `gemini-space` 是只读对照，本项目不改它。
+
+## 目录
+
+- [要求](#要求)
+- [安装](#安装)
+- [五分钟上手](#五分钟上手)
+- [接到网页版 Gemini](#接到网页版-gemini)
+- [四种接法](#四种接法)
+- [Tailscale 和 cloudflared](#tailscale-和-cloudflared)
+- [命令](#命令)
+- [配置](#配置)
+- [工具](#工具)
+- [行为约定](#行为约定)
+- [本机 stdio](#本机-stdio)
+- [审计页和图标](#审计页和图标)
+- [进程和端口](#进程和端口)
+- [排错](#排错)
+- [环境变量](#环境变量)
+- [开发](#开发)
+- [许可证](#许可证)
+
+## 要求
+
+- Python 3.13+
+- [uv](https://docs.astral.sh/uv/)
+- 网页版 Gemini：HTTPS 主机名（Tailscale Funnel 或 Cloudflare 即可）
+- Tailscale 接法：已登录的 Tailscale，后台打开 Funnel 和 HTTPS 证书
+- Cloudflare 接法：`PATH` 里有 `cloudflared`（不需要 Cloudflare 账号）
+
+## 安装
+
+```bash
+git clone https://github.com/luckfu/gemini-hands.git
+cd gemini-hands
+uv sync
+```
+
+之后用 `uv run gemini-hands …`。装成脚本后也可以直接 `gemini-hands`。
+
+## 五分钟上手
+
+```bash
+uv run gemini-hands serve
+```
+
+还没有配置时会打开终端界面。选别人怎么连到这台机器，填工作目录，点 **Save and start**（中文界面是「保存并启动」）。
+
+<p align="center"><img src="docs/setup.svg" alt="配置界面：语言、接法、端口、工作目录，以及 MCP 地址预览"></p>
+
+启动日志会打印 MCP 地址和主人密码。也可以随时再看：
+
+```bash
+uv run gemini-hands url         # 网页版 Gemini 要填的 https://…/mcp
+uv run gemini-hands password    # 主人密码，并复制到剪贴板
+```
+
+把地址填进 Gemini 自定义 Connector。Client ID / Secret 留空。授权页粘贴主人密码。
+
+<p align="center"><img src="docs/home.svg" alt="配置完成后的首页：MCP 地址、主人密码、启动服务和修改配置"></p>
+
+日常：
+
+```bash
+uv run gemini-hands serve      # 启动
+uv run gemini-hands stop       # 停止
+uv run gemini-hands setup      # 改配置
+uv run gemini-hands doctor     # 自检
+```
+
+语言（默认英文）：
+
+```bash
+uv run gemini-hands config set language=zh    # 中文
+uv run gemini-hands config set language=en    # English
+```
+
+## 接到网页版 Gemini
+
+```mermaid
+sequenceDiagram
+    participant You as 你
+    participant Hands as Gemini Hands
+    participant Gemini as 网页版 Gemini
+    You->>Hands: serve（Funnel 或 Cloudflare）
+    Hands-->>You: https://主机/mcp + 主人密码
+    You->>Gemini: 自定义 Connector 地址，ID/Secret 留空
+    Gemini->>Hands: OAuth 注册并授权
+    You->>Hands: 粘贴主人密码
+    Hands-->>Gemini: code 和令牌
+    Gemini->>Hands: 调用 MCP 工具
+```
+
+1. 服务必须在跑。
+2. 打开 [gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors) → **+ Custom**。
+3. MCP Server URL 填 `uv run gemini-hands url` 的输出，例如：
+
+   ```text
+   https://macbook-air.你的tailnet.ts.net/mcp
+   https://xxxx.trycloudflare.com/mcp
+   ```
+
+4. **Client ID**、**Client Secret** 留空。动态客户端注册会接受 Gemini 的 6 个 `oauth-redirect*.googleusercontent.com` 回调。
+5. 批准页粘贴主人密码：启动日志里那一行，或 `uv run gemini-hands password`。它在 `~/.gemini-hands/auth.json` 的 `ownerToken`，不是 Google 账号密码。
+6. 连上之后，普通对话和 Gemini Task 都可以调工具。
+
+Google 按**主机名**绑定 Connector。不要在同一个主机名下再挂第二个测试 Connector，否则会 401。并行测试请换主机名（例如 `*.ts.net` 和 `*.trycloudflare.com`）。
+
+trycloudflare 每次启动主机名都会变，Gemini 里要改成新地址。Tailscale Funnel 一般跟着机器名，可以长期用同一条。
+
+## 四种接法
+
+<p align="center"><img src="docs/modes.svg" alt="local、tailscale、cloudflare、public 四种接法"></p>
+
+Gemini Hands 始终只监听本机（`public` 听 `0.0.0.0`）。远程接法把 HTTPS 转到这个端口。默认 `7676`。
+
+| 接法 | `connect` | 网页版 Gemini | 谁开隧道 |
+|---|---|---|---|
+| 只给本机 | `local` | 连不过来 | 无。填 `http://127.0.0.1:7676/mcp` 或用 stdio |
+| Tailscale Funnel | `tailscale` | `https://机器名.ts.net/mcp` | 启动时 `tailscale funnel --bg --yes <端口>` |
+| Cloudflare 隧道 | `cloudflare` | `https://xxxx.trycloudflare.com/mcp` | 启动时 `cloudflared` 开通 trycloudflare |
+| 已有公网 HTTPS | `public` | 你填的 `https://域名/mcp` | 你的反代把 443 转过来 |
+
+### local
+
+只给这台电脑上的客户端。不启用 OAuth。适合本机 Gemini、调试、`stdio`。
+
+### tailscale
+
+1. 安装并登录 Tailscale（[下载](https://tailscale.com/download)）。
+2. 在 [管理后台 DNS](https://login.tailscale.com/admin/dns) 打开 **HTTPS 证书** 和 **Funnel**。
+3. `gemini-hands config set connect=tailscale` 后 `serve`。地址留空，启动时开通 Funnel。没有 `tailscale` 会打印安装说明并退出。
+4. 主机名一般是 `https://<机器名>.<tailnet>.ts.net`，比较稳定。
+
+### cloudflare
+
+1. 安装 `cloudflared` 并保证在 `PATH` 里（[下载](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)）。
+2. 选 Cloudflare，https 地址**留空**。
+3. 启动时开通 `*.trycloudflare.com`。不需要 Cloudflare 账号。找不到命令会打印说明并退出，不会代为安装。
+4. 网页版 Gemini 必须用**这次启动打印的**主机名。
+5. 已有固定域名时，把 `https://space.你的域名` 写入配置，服务不会再开 trycloudflare。
+
+### public
+
+前面已经有 Nginx / Caddy / 云负载均衡终止 TLS。Gemini Hands 听 `0.0.0.0:<端口>`。配置里填浏览器已经能打开的 https 根地址，不要带 `/mcp`。
+
+## Tailscale 和 cloudflared
+
+只有网页版 Gemini 才需要隧道。`stdio` / `connect=local` 不用。
+
+### Tailscale
+
+| 系统 | 常见装法 |
+|---|---|
+| macOS | 官网 App，或 `brew install --cask tailscale` |
+| Windows | 安装包，或 `winget install Tailscale.Tailscale` |
+| Linux | 官网按发行版给的包，或 `curl -fsSL https://tailscale.com/install.sh \| sh` |
+
+### cloudflared
+
+| 系统 | 常见装法 |
+|---|---|
+| macOS | `brew install cloudflared` |
+| Windows | `winget install Cloudflare.cloudflared`，或 `.msi` |
+| Debian / Ubuntu | Cloudflare apt 源，或 GitHub Releases 的 `.deb` |
+| 其他 Linux | GitHub Releases 里对应架构的二进制，放进 `PATH` |
+
+不要假定每台机器都有 `brew`。终端里能跑 `cloudflared --version`、`tailscale status` 即可。
+
+## 命令
+
+```text
+gemini-hands                 打开界面。没有配置就新建；有配置则启动或修改
+gemini-hands setup           直接进入修改
+gemini-hands config          查看当前配置（同 config show）
+gemini-hands config show
+gemini-hands config path     打印 ~/.gemini-hands/config.json
+gemini-hands config set …    改单项，不必重写全部
+gemini-hands password        打印主人密码并复制到剪贴板
+gemini-hands url             打印网页版 Gemini 要填的 MCP 地址
+gemini-hands serve           按配置启动。没有配置就先打开界面
+gemini-hands serve --setup   先改配置再启动
+gemini-hands serve --stdio   同 stdio
+gemini-hands stop            停掉正在跑的 HTTP
+gemini-hands doctor          检查接法、地址、隧道
+gemini-hands status          同 doctor
+gemini-hands stdio           本机子进程，不必先配置
+gemini-hands init            用参数写一整份配置（需要 --connect）
+```
+
+```bash
+gemini-hands setup
+gemini-hands config set workspace ~/Documents/gemini-hands
+gemini-hands config set connect=cloudflare
+gemini-hands config set connect=tailscale
+gemini-hands config set port=7676
+gemini-hands config set public-url=https://space.example.com
+gemini-hands config set workspace=~/项目 connect=local
+gemini-hands config set language=zh
+```
+
+`config set` 可写：`connect`、`port`、`workspace`、`public-url`、`listen-host`、`hold-ms`、`language`。切换接法会清掉旧公网地址，让 Tailscale / Cloudflare 重新开通。
+
+正在跑的服务不会自己吃到新配置：
+
+```bash
+gemini-hands stop
+gemini-hands serve
+```
+
+一次性写入（覆盖整份，不是合并）：
+
+```bash
+gemini-hands init --connect cloudflare --port 7676 --workspace ~
+gemini-hands init --connect public --public-url https://space.example.com --port 7676
+```
+
+## 配置
+
+文件在 `~/.gemini-hands/`（`GEMINI_HANDS_HOME` 可改）。若只有旧的 `~/.gemini-space`，第一次启动会改名。
+
+| 文件 | 内容 |
+|---|---|
+| `config.json` | 接法、端口、工作目录、公网地址、语言 |
+| `auth.json` | 主人密码 `ownerToken` |
+| `http.json` | 正在跑的 HTTP 进程（启动时写，退出时删） |
+| `cloudflared.log` | trycloudflare 日志 |
+| `tailscale.log` | Funnel 日志 |
+
+| 字段 | 含义 | 默认 |
+|---|---|---|
+| `connect` | `local` / `tailscale` / `cloudflare` / `public` | 必填 |
+| `listenPort` | 本机端口 | `7676` |
+| `listenHost` | 一般不用填。`public` 默认 `0.0.0.0`，其余 `127.0.0.1` | `null` |
+| `publicBaseUrl` | https 根地址，不要带 `/mcp`。Tailscale / Cloudflare 可留空 | `null` |
+| `workspace` | `run_command` 的起始目录 | 家目录 |
+| `holdMs` | 返回 task id 前最多等多少毫秒 | `45000`（500–55000） |
+| `language` | 界面语言 `zh` 或 `en` | `en` |
+
+界面（`gemini-hands` / `setup`）顶部可选 **中文 / English**。首页会显示主人密码。`serve` 每次启动也会打印。
+
+## 工具
+
+参数是 PascalCase。路径必须是绝对路径。没有单独的「打开工作区」步骤。
+
+| 工具 | 作用 |
+|---|---|
+| `read_file` | 读文本。单次最多 800 行或 46080 字节；超过 100MB 或二进制不内联 |
+| `write_file` | 创建或覆盖。已存在时要 `Overwrite` 或 `Append` |
+| `edit_file` | 把每一处 `Target` 换成 `Replacement`，空白必须一致 |
+| `list_dir` | 列目录 |
+| `grep_search` | 搜文件内容，可正则、可忽略大小写 |
+| `find_by_name` | 按 glob 找文件名，例如 `*.py` |
+| `run_command` | 在工作目录跑 zsh。非守护进程会先等；超时返回 task id |
+| `manage_task` | `list` / `status` / `send_input` / `kill` 后台命令 |
+| `execute` | Code Mode：一段 async Python，里面 `await tools.read_file({"Path": "…"})` |
+| `poll_execution` | 等还在跑的 `execute` |
+| `cancel_execution` | 取消 `execute` |
+| `server_info` | 当前接法和 MCP 地址，不读文件 |
+
+`run_command` 常用：`CommandLine`、`toolSummary`、`WaitMsBeforeAsync`、`IsDaemon`、`Confirm`。
+
+没有网页搜索、浏览器、定时任务、子代理调度。那些不在范围内。
+
+## 行为约定
+
+**工作目录。** `run_command` 的 cwd 是 `workspace`，默认家目录。读写真文件仍用绝对路径，可以指向工作目录之外。
+
+**等待。** 非守护命令在服务端等到结束，最长约 `holdMs`（默认 45 秒）。超时返回 task id，再用 `manage_task` + `Action=status` + `TaskId`。
+
+**会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
+
+**破坏性命令。** `rm -rf` 打到 `/`、`~`、`*`，以及 `mkfs` / `shutdown` / `reboot` / `dd` 等会先拒绝。对话里同意后，同一条命令加 `Confirm: true` 再试。
+
+**Code Mode。** 一次改很多文件用 `execute`，在 async Python 里调 `tools.*`。单次最多 64 次工具调用，最多 6 个并发。
+
+**OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册。主人密码只用于授权页。
+
+## 本机 stdio
+
+给本机 Gemini / 编辑器当子进程，不监听端口，也不必先写配置：
+
+```bash
+uv run gemini-hands stdio
+```
+
+协议走 stdout，人看的日志在 stderr。若已有配置，会沿用 `workspace` 和 `holdMs`。
+
+## 审计页和图标
+
+远程接法启动后：
+
+- 审计页：`https://主机名/web/`（先用主人密码登录）
+- 图标：`https://主机名/icon.png`（还有 `/icon.svg`、`/favicon.png`）
+
+MCP `initialize` 会带上 `title` 和 `icons`。网页版 Gemini 自定义应用目前多半仍显示默认图标；文件已经按协议挂上。
+
+## 进程和端口
+
+同一时间只跑一份 HTTP。再执行 `serve` 会打印已有 pid 和地址然后退出。
+
+首选端口被别的程序占用时，会从该端口起往后找（最多 30 个），写入配置并打印换端口。若占用者就是自己这份进程，则不会再启一份。
+
+`stop` 发 SIGTERM。Cloudflare 临时隧道随进程退出；Tailscale Funnel 是节点配置，下次 `serve` 会按新端口再开通。
+
+## 排错
+
+| 现象 | 处理 |
+|---|---|
+| Gemini 要填 Client ID / Secret | 动态注册失败。看日志 `POST /register`，确认服务在跑、隧道通、回调主机名被允许 |
+| 授权页不知道填什么 | `gemini-hands password`，或启动日志 `Owner password:` /「主人密码:」 |
+| 授权后 401 | 同一主机名下挂了第二个 Connector，或 trycloudflare 主机名已经变了 |
+| `url` 只有 `http://127.0.0.1` | 远程接法还没启动，或还在申请隧道 |
+| Tailscale Funnel 失败 | 已安装并登录？后台 Funnel / HTTPS 证书打开了？在 PATH 里？看 `~/.gemini-hands/tailscale.log` |
+| 未找到 tailscale / cloudflared | 选了对应接法但没装工具。装好后再 `serve`。不会代为安装 |
+| trycloudflare 超时 | 看 `~/.gemini-hands/cloudflared.log`；网络要能连 Cloudflare |
+| 改了配置但行为没变 | `gemini-hands stop && gemini-hands serve` |
+| 端口被占 | 看启动日志换到的端口；或 `stop` 后再启动 |
+| 破坏性命令被拒 | 对话里确认后让模型带 `Confirm: true` 再调一次 |
+
+```bash
+uv run gemini-hands doctor
+curl -sS http://127.0.0.1:7676/healthz
+curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
+```
+
+## 环境变量
+
+| 变量 | 含义 |
+|---|---|
+| `GEMINI_HANDS_HOME` | 配置目录，默认 `~/.gemini-hands` |
+| `GEMINI_SPACE_HOME` | 同上（旧名） |
+| `GEMINI_HANDS_LANG` | `zh` 或 `en`，覆盖配置里的语言 |
+
+## 开发
+
+```bash
+uv sync
+uv run python -m unittest discover -s tests
+```
+
+包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。
+
+## 许可证
+
+[MIT](LICENSE)

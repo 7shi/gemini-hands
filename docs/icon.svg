@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gemini Hands">
+  <rect width="512" height="512" rx="112" fill="#123047"/>
+  <g fill="#F6C945">
+    <ellipse cx="256" cy="318" rx="108" ry="128"/>
+    <rect x="198" y="78" width="38" height="210" rx="19"/>
+    <rect x="244" y="54" width="40" height="230" rx="20"/>
+    <rect x="292" y="78" width="36" height="205" rx="18"/>
+    <rect x="336" y="118" width="32" height="170" rx="16"/>
+    <ellipse cx="148" cy="278" rx="42" ry="72"/>
+  </g>
+  <path fill="#F4F1DE" d="M412 78l18 44 48 10-38 30 12 46-40-26-40 26 12-46-38-30 48-10z"/>
+</svg>

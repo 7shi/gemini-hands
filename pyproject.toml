@@ -1,0 +1,21 @@
+[project]
+name = "gemini-hands"
+version = "0.1.0"
+description = "Local hands for Gemini Web and a Gemini app on the same machine."
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "luckfu", email = "luckfu@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=1.9",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+gemini-hands = "gemini_hands:main"
+
+[build-system]
+requires = ["uv_build>=0.11.28,<0.12.0"]
+build-backend = "uv_build"

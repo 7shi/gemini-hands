@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import time
+import unittest
+from urllib.parse import parse_qs, urlparse
+
+from mcp.server.auth.provider import AuthorizationParams, AuthorizeError, RegistrationError
+from mcp.shared.auth import OAuthClientInformationFull
+from pydantic import AnyUrl
+
+from gemini_hands.oauth_provider import OwnerOAuthProvider, redirect_allowed
+
+
+class OAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_password_does_not_issue_a_code(self) -> None:
+        provider, client = _provider()
+        txn = await _txn(provider, client)
+        with self.assertRaises(AuthorizeError):
+            provider.approve(txn, "nope")
+
+    async def test_refresh_stays_valid_during_grace_and_then_expires(self) -> None:
+        provider, client = _provider()
+        txn = await _txn(provider, client)
+        target = provider.approve(txn, "owner-password-ok")
+        code = parse_qs(urlparse(target).query)["code"][0]
+        loaded = await provider.load_authorization_code(client, code)
+        assert loaded is not None
+        issued = await provider.exchange_authorization_code(client, loaded)
+        assert issued.refresh_token is not None
+        current = await provider.load_refresh_token(client, issued.refresh_token)
+        assert current is not None
+        rotated = await provider.exchange_refresh_token(client, current, ["gemini-hands"])
+        self.assertNotEqual(rotated.refresh_token, issued.refresh_token)
+        still = await provider.load_refresh_token(client, issued.refresh_token)
+        self.assertIsNotNone(still)
+        provider.grace[issued.refresh_token].until = time.time() - 1
+        self.assertIsNone(await provider.load_refresh_token(client, issued.refresh_token))
+
+    async def test_gemini_registers_all_six_google_redirects(self) -> None:
+        provider, _client = _provider()
+        uris = [
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp",
+            "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp",
+            "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp",
+            "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp",
+            "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp",
+            "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp",
+        ]
+        for uri in uris:
+            self.assertTrue(redirect_allowed(uri), uri)
+        client = OAuthClientInformationFull(
+            client_id="spark",
+            redirect_uris=[AnyUrl(uri) for uri in uris],
+        )
+        await provider.register_client(client)
+        self.assertIn("spark", provider.clients)
+
+    async def test_unknown_register_redirect_is_a_registration_error(self) -> None:
+        provider, _client = _provider()
+        with self.assertRaises(RegistrationError):
+            await provider.register_client(
+                OAuthClientInformationFull(
+                    client_id="evil",
+                    redirect_uris=[AnyUrl("https://evil.example/callback")],
+                )
+            )
+
+    async def test_public_redirect_hosts_are_rejected(self) -> None:
+        provider, client = _provider()
+        with self.assertRaises(AuthorizeError):
+            await provider.authorize(client, AuthorizationParams(
+                state=None,
+                scopes=["gemini-hands"],
+                code_challenge="challenge",
+                redirect_uri=AnyUrl("https://evil.example/callback"),
+                redirect_uri_provided_explicitly=True,
+                resource="https://space.example/mcp",
+            ))
+
+
+def _provider() -> tuple[OwnerOAuthProvider, OAuthClientInformationFull]:
+    provider = OwnerOAuthProvider(
+        "owner-password-ok",
+        {"https://space.example/mcp"},
+        "https://space.example",
+        grace_seconds=300,
+    )
+    client = OAuthClientInformationFull(
+        client_id="gemini",
+        redirect_uris=[AnyUrl("https://gemini.google.com/callback")],
+    )
+    return provider, client
+
+
+async def _txn(provider: OwnerOAuthProvider, client: OAuthClientInformationFull) -> str:
+    await provider.register_client(client)
+    url = await provider.authorize(client, AuthorizationParams(
+        state="xyz",
+        scopes=["gemini-hands"],
+        code_challenge="challenge",
+        redirect_uri=AnyUrl("https://gemini.google.com/callback"),
+        redirect_uri_provided_explicitly=True,
+        resource="https://space.example/mcp",
+    ))
+    return urlparse(url).query.split("txn=")[1]
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", "dist"}
+MAX_LIST = 500
+MAX_HITS = 100
+
+
+def list_dir(path: Path) -> str:
+    if not path.is_dir():
+        raise ToolError("path is not a directory")
+    names = sorted(path.iterdir(), key=lambda item: item.name)
+    lines = []
+    for item in names[:MAX_LIST]:
+        suffix = "/" if item.is_dir() else ""
+        lines.append(item.name + suffix)
+    extra = ""
+    if len(names) > MAX_LIST:
+        extra = f"\n... {len(names) - MAX_LIST} more entries omitted"
+    return f"{len(names)} entries in {path}\n" + "\n".join(lines) + extra
+
+
+def grep_search(path: Path, query: str, case_insensitive: bool, is_regex: bool) -> str:
+    if not query:
+        raise ToolError("Query must not be empty")
+    import re
+
+    flags = re.IGNORECASE if case_insensitive else 0
+    pattern = re.compile(query if is_regex else re.escape(query), flags)
+    hits: list[str] = []
+    for file_path in _files(path):
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "\0" in text[:2000]:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if pattern.search(line):
+                hits.append(f"{file_path}:{number}:{line[:240]}")
+                if len(hits) >= MAX_HITS:
+                    return f"{len(hits)} matches, search stopped early\n" + "\n".join(hits)
+    if not hits:
+        return "No matches"
+    return f"{len(hits)} matches\n" + "\n".join(hits)
+
+
+def find_by_name(path: Path, pattern: str) -> str:
+    if not pattern:
+        raise ToolError("Pattern must not be empty")
+    from fnmatch import fnmatch
+
+    found: list[str] = []
+    for file_path in _files(path, include_dirs=True):
+        if fnmatch(file_path.name, pattern):
+            found.append(str(file_path))
+            if len(found) >= MAX_HITS:
+                break
+    if not found:
+        return "No matches"
+    note = " search stopped early" if len(found) >= MAX_HITS else ""
+    return f"{len(found)} matches{note}\n" + "\n".join(found)
+
+
+def _files(path: Path, include_dirs: bool = False):
+    if path.is_file():
+        yield path
+        return
+    if not path.is_dir():
+        raise ToolError("path does not exist")
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
+        current = Path(dirpath)
+        if include_dirs:
+            for name in dirnames:
+                yield current / name
+        for name in filenames:
+            yield current / name

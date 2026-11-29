@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.server import MCPServer
+from pydantic import Field
+
+from gemini_hands import code_mode, commands, files, search
+from gemini_hands.runtime import Runtime, Session
+from gemini_hands.schema_clean import clean_gemini_schema
+
+INSTRUCTIONS = """\
+These tools run on the owner's computer. Pass absolute paths. There is no workspace-open step. run_command starts in the configured working directory.
+
+Prefer list_dir, grep_search, and find_by_name for looking around. Use run_command for tests, builds, and git.
+
+Non-daemon commands wait on the server before returning. If a command comes back with a task id, call manage_task with Action "status" and that TaskId; the server waits again until it finishes or the hold expires.
+
+When a change touches many files, call execute with an async Python body. Example: text = await tools.read_file({"Path": "/abs/path"}); return text. The same shape works for write_file, edit_file, run_command, manage_task, list_dir, grep_search, and find_by_name.
+
+A path written by one Gemini session is claimed. Another session cannot write that path or its children.
+
+Destructive commands are refused until the user agrees in the chat and the same call is retried with Confirm true.
+"""
+
+
+def mount_tools(server: MCPServer, runtime: Runtime) -> None:
+    @server.tool(name="read_file", description="Read a text file. Each call returns at most 800 lines or 46080 bytes.")
+    async def read_file(
+        Path: Annotated[str, Field(description="Absolute path of the file.")],
+        ctx: Context,
+        StartLine: Annotated[int | None, Field(description="First line to read, starting at 1.")] = None,
+        EndLine: Annotated[int | None, Field(description="Last line to read, inclusive.")] = None,
+        ByteOffset: Annotated[int | None, Field(description="Byte offset into the selected text.")] = None,
+    ) -> str:
+        return await _call(runtime, ctx, "read_file", {
+            "Path": Path, "StartLine": StartLine, "EndLine": EndLine, "ByteOffset": ByteOffset,
+        })
+
+    @server.tool(name="write_file", description="Create or replace a file. Parent directories are created. Set Overwrite or Append when the file exists.")
+    async def write_file(
+        Path: Annotated[str, Field(description="Absolute path of the file.")],
+        Content: Annotated[str, Field(description="Full contents to write.")],
+        ctx: Context,
+        Overwrite: Annotated[bool, Field(description="Replace an existing file.")] = False,
+        Append: Annotated[bool, Field(description="Append to an existing file.")] = False,
+        ArtifactMetadata: Annotated[dict[str, Any] | None, Field(description="Ignored. Omit for ordinary files.")] = None,
+    ) -> str:
+        del ArtifactMetadata
+        return await _call(runtime, ctx, "write_file", {
+            "Path": Path, "Content": Content, "Overwrite": Overwrite, "Append": Append,
+        })
+
+    @server.tool(name="edit_file", description="Replace every exact occurrence of Target in a file. Target must match the file text, including whitespace.")
+    async def edit_file(
+        Path: Annotated[str, Field(description="Absolute path of the file.")],
+        Target: Annotated[str, Field(description="Exact text to replace.")],
+        Replacement: Annotated[str, Field(description="Text to put in place of Target. Empty deletes it.")],
+        ctx: Context,
+        ArtifactMetadata: Annotated[dict[str, Any] | None, Field(description="Ignored. Omit for ordinary files.")] = None,
+    ) -> str:
+        del ArtifactMetadata
+        return await _call(runtime, ctx, "edit_file", {
+            "Path": Path, "Target": Target, "Replacement": Replacement,
+        })
+
+    @server.tool(name="list_dir", description="List one directory. Prefer this over a shell ls.")
+    async def list_dir(
+        Path: Annotated[str, Field(description="Absolute directory path.")],
+        ctx: Context,
+    ) -> str:
+        return await _call(runtime, ctx, "list_dir", {"Path": Path})
+
+    @server.tool(name="grep_search", description="Search file contents under a path. Prefer this over a shell grep.")
+    async def grep_search(
+        Path: Annotated[str, Field(description="Absolute file or directory.")],
+        Query: Annotated[str, Field(description="Text to find. A regular expression when IsRegex is true.")],
+        ctx: Context,
+        CaseInsensitive: Annotated[bool, Field(description="Ignore case.")] = False,
+        IsRegex: Annotated[bool, Field(description="Treat Query as a regular expression.")] = False,
+    ) -> str:
+        return await _call(runtime, ctx, "grep_search", {
+            "Path": Path, "Query": Query, "CaseInsensitive": CaseInsensitive, "IsRegex": IsRegex,
+        })
+
+    @server.tool(name="find_by_name", description="Find files or directories by name glob. Prefer this over find or ls.")
+    async def find_by_name(
+        Path: Annotated[str, Field(description="Absolute directory to search.")],
+        Pattern: Annotated[str, Field(description="Glob matched against each name, such as *.py.")],
+        ctx: Context,
+    ) -> str:
+        return await _call(runtime, ctx, "find_by_name", {"Path": Path, "Pattern": Pattern})
+
+    @server.tool(
+        name="run_command",
+        description="Run a zsh command. The server waits for it to finish. A long command returns a task id for manage_task.",
+    )
+    async def run_command(
+        CommandLine: Annotated[str, Field(description="Exact command line.")],
+        toolSummary: Annotated[str, Field(description="Short noun phrase describing the command.")],
+        WaitMsBeforeAsync: Annotated[int, Field(description="Hint from 500 to 10000. The server may wait longer.")],
+        ctx: Context,
+        IsDaemon: Annotated[bool, Field(description="True for a process that should stay running, such as a dev server.")] = False,
+        Confirm: Annotated[bool, Field(description="True only after the user agrees to a previously refused command.")] = False,
+    ) -> str:
+        return await _call(runtime, ctx, "run_command", {
+            "CommandLine": CommandLine,
+            "toolSummary": toolSummary,
+            "WaitMsBeforeAsync": WaitMsBeforeAsync,
+            "IsDaemon": IsDaemon,
+            "Confirm": Confirm,
+        })
+
+    @server.tool(name="manage_task", description="List, wait on, write to, or kill a background command from this session.")
+    async def manage_task(
+        Action: Annotated[str, Field(description="list, status, send_input, or kill.")],
+        ctx: Context,
+        TaskId: Annotated[str | None, Field(description="Task id returned by run_command.")] = None,
+        Input: Annotated[str | None, Field(description="Bytes to write to the task. Required for send_input.")] = None,
+    ) -> str:
+        return await _call(runtime, ctx, "manage_task", {"Action": Action, "TaskId": TaskId, "Input": Input})
+
+    @server.tool(name="execute", description="Run an async Python snippet that can await tools.* to batch many local operations in one call.")
+    async def execute(
+        code: Annotated[str, Field(description="Async Python body. await tools.read_file({'Path': '/abs'}) and return a value.")],
+        ctx: Context,
+        yield_time_ms: Annotated[int | None, Field(description="How long to wait before returning an execution_id.")] = None,
+    ) -> str:
+        return await _call(runtime, ctx, "execute", {"code": code, "yield_time_ms": yield_time_ms})
+
+    @server.tool(name="poll_execution", description="Wait for an execute snippet that was still running.")
+    async def poll_execution(
+        execution_id: Annotated[str, Field(description="execution_id from execute.")],
+        ctx: Context,
+        yield_time_ms: Annotated[int | None, Field(description="How long to wait.")] = None,
+    ) -> str:
+        return await _call(runtime, ctx, "poll_execution", {
+            "execution_id": execution_id, "yield_time_ms": yield_time_ms,
+        })
+
+    @server.tool(name="cancel_execution", description="Cancel a running execute snippet.")
+    async def cancel_execution(
+        execution_id: Annotated[str, Field(description="execution_id from execute.")],
+        ctx: Context,
+    ) -> str:
+        return await _call(runtime, ctx, "cancel_execution", {"execution_id": execution_id})
+
+    for tool in server._tool_manager.list_tools():
+        tool.parameters = clean_gemini_schema(tool.parameters)
+
+
+async def dispatch(runtime: Runtime, session: Session, name: str, args: dict[str, Any]) -> str:
+    if name == "read_file":
+        return files.read_file(
+            files.absolute_path(str(args.get("Path", ""))),
+            _optional_int(args.get("StartLine")),
+            _optional_int(args.get("EndLine")),
+            _optional_int(args.get("ByteOffset")),
+        )
+    if name in {"write_file", "edit_file"}:
+        path = files.absolute_path(str(args.get("Path", "")))
+        with runtime.lock(path):
+            runtime.ensure_claim(session, path)
+            if name == "write_file":
+                content = args.get("Content")
+                return files.write_file(
+                    path,
+                    "" if content is None else str(content),
+                    bool(args.get("Overwrite")),
+                    bool(args.get("Append")),
+                )
+            return files.edit_file(path, str(args.get("Target", "")), str(args.get("Replacement", "")))
+    if name == "list_dir":
+        return search.list_dir(files.absolute_path(str(args.get("Path", ""))))
+    if name == "grep_search":
+        return search.grep_search(
+            files.absolute_path(str(args.get("Path", ""))),
+            str(args.get("Query", "")),
+            bool(args.get("CaseInsensitive")),
+            bool(args.get("IsRegex")),
+        )
+    if name == "find_by_name":
+        return search.find_by_name(
+            files.absolute_path(str(args.get("Path", ""))),
+            str(args.get("Pattern", "")),
+        )
+    if name == "run_command":
+        return await commands.run_command(
+            runtime,
+            session,
+            str(args.get("CommandLine", "")),
+            bool(args.get("IsDaemon")),
+            int(args.get("WaitMsBeforeAsync") or 5000),
+            bool(args.get("Confirm")),
+        )
+    if name == "manage_task":
+        task_id = args.get("TaskId")
+        data = args.get("Input")
+        return await commands.manage_task(
+            runtime,
+            session,
+            str(args.get("Action", "")),
+            str(task_id) if task_id else None,
+            str(data) if data is not None else None,
+        )
+    if name == "execute":
+        code = str(args.get("code", ""))
+        if not code.strip():
+            raise ToolError("execute requires code")
+        snapshot = await code_mode.start_execution(runtime, session, code, _yield_ms(runtime, args.get("yield_time_ms")))
+        return _snapshot_text(snapshot)
+    if name == "poll_execution":
+        snapshot = await code_mode.poll_execution(
+            runtime, str(args.get("execution_id", "")), _yield_ms(runtime, args.get("yield_time_ms")),
+        )
+        return _snapshot_text(snapshot)
+    if name == "cancel_execution":
+        snapshot = await code_mode.cancel_execution(runtime, str(args.get("execution_id", "")))
+        return _snapshot_text(snapshot)
+    raise ToolError(f"unknown tool {name}")
+
+
+async def _call(runtime: Runtime, ctx: Context, name: str, args: dict[str, Any]) -> str:
+    session = runtime.session(_session_id(ctx))
+    try:
+        text = await dispatch(runtime, session, name, args)
+    except ToolError as error:
+        runtime.record(session.session_id, name, args, str(error), True)
+        raise
+    skip = args.get("TaskId") if name == "manage_task" else None
+    output = text + runtime.take_notices(session, str(skip) if skip else None)
+    runtime.record(session.session_id, name, args, output, False)
+    return output
+
+
+def _session_id(ctx: Context) -> str:
+    request = ctx.request_context.request if ctx.request_context else None
+    if request is None:
+        return "stateless"
+    raw = request.headers.get("mcp-session-id", "").strip()
+    return raw or "stateless"
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _yield_ms(runtime: Runtime, value: object) -> int:
+    if value is None:
+        return runtime.hold_ms
+    parsed = int(value)
+    return min(runtime.hold_ms, max(200, parsed))
+
+
+def _snapshot_text(snapshot: dict[str, Any]) -> str:
+    import json
+
+    return json.dumps(snapshot, ensure_ascii=False, default=str)
