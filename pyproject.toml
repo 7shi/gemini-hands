@@ -7,7 +7,7 @@ license = "MIT"
 authors = [
     { name = "luckfu", email = "luckfu@gmail.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
     "mcp>=1.9",
     "textual>=8.2.8",

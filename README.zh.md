@@ -45,7 +45,7 @@
 
 ## 要求
 
-- Python 3.13+
+- Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - 网页版 Gemini：HTTPS 主机名（Tailscale Funnel 或 Cloudflare 即可）
 - Tailscale 接法：已登录的 Tailscale，后台打开 Funnel 和 HTTPS 证书

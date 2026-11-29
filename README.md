@@ -45,7 +45,7 @@ Private repo: <https://github.com/luckfu/gemini-hands>. The sibling Node project
 
 ## Requirements
 
-- Python 3.13+
+- Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - Gemini on the web: an HTTPS hostname (Tailscale Funnel or Cloudflare is enough)
 - Tailscale mode: signed-in Tailscale app, Funnel and HTTPS certificates enabled in the admin console
