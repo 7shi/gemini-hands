@@ -152,6 +152,13 @@ def mount_tools(server: MCPServer, runtime: Runtime) -> None:
 
 
 async def dispatch(runtime: Runtime, session: Session, name: str, args: dict[str, Any]) -> str:
+    try:
+        return await _dispatch(runtime, session, name, args)
+    except OSError as error:
+        raise ToolError(_os_message(name, error)) from error
+
+
+async def _dispatch(runtime: Runtime, session: Session, name: str, args: dict[str, Any]) -> str:
     if name == "read_file":
         return files.read_file(
             files.absolute_path(str(args.get("Path", ""))),
@@ -233,6 +240,18 @@ async def _call(runtime: Runtime, ctx: Context, name: str, args: dict[str, Any])
     output = text + runtime.take_notices(session, str(skip) if skip else None)
     runtime.record(session.session_id, name, args, output, False)
     return output
+
+
+def _os_message(name: str, error: OSError) -> str:
+    detail = error.strerror or str(error)
+    target = error.filename
+    if isinstance(target, bytes):
+        target = target.decode(errors="replace")
+    suffix = f" ({target})" if target else ""
+    hint = ""
+    if getattr(error, "errno", None) in {1, 13, 30}:  # EPERM, EACCES, EROFS
+        hint = ". The path is not writable by this process"
+    return f"{name} failed: {detail}{suffix}{hint}"
 
 
 def _session_id(ctx: Context) -> str:

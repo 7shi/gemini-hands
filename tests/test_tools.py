@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.server import MCPServer
@@ -68,6 +69,19 @@ class FileToolTests(unittest.TestCase):
                 "Path": str(path), "Target": "a", "Replacement": "b",
             }))
         self.assertEqual(path.read_text(encoding="utf-8"), "a")
+
+    def test_os_errors_become_readable_tool_errors(self) -> None:
+        path = self.root / "blocked.txt"
+        denial = OSError(30, "Read-only file system", str(path))
+        with mock.patch("gemini_hands.files.write_file", side_effect=denial):
+            with self.assertRaises(ToolError) as caught:
+                asyncio.run(dispatch(self.runtime, self.session, "write_file", {
+                    "Path": str(path), "Content": "x",
+                }))
+        message = str(caught.exception)
+        self.assertIn("write_file failed: Read-only file system", message)
+        self.assertIn(str(path), message)
+        self.assertIn("not writable by this process", message)
 
     def test_destructive_commands_require_confirmation(self) -> None:
         with self.assertRaises(ToolError):

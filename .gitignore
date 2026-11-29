@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local runtime state when the server is started from this checkout
+.gh-home/
