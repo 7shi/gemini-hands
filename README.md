@@ -66,7 +66,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-Pick the file that matches this machine. Linux x86_64 is built on Ubuntu 22.04 (glibc 2.35). Linux aarch64 is built on Ubuntu 24.04. The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
+Pick the file that matches this machine. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
 
 From a checkout:
 

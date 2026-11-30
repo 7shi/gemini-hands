@@ -13,6 +13,11 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # Ubuntu 24.04 ships CPython 3.12 linked to glibc 2.38. PyInstaller would
+    # bundle that interpreter, and the binary then fails on RHEL 9 (glibc 2.34).
+    # uv's standalone CPython only needs glibc 2.17.
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +37,10 @@ jobs:
           enable-cache: true
 
       - name: Install the project
-        run: uv sync --frozen
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+          uv run python -c 'import sys; prefix = sys.base_prefix; assert "cpython-" in prefix, prefix; print(prefix)'
 
       - name: Build the one-file executable
         run: uv run --with pyinstaller pyinstaller --noconfirm --clean packaging/gemini-hands.spec
@@ -48,6 +56,22 @@ jobs:
           if ! grep -q '"line": "42"' worker.out; then
             echo "code worker output:" >&2
             cat worker.out >&2
+            exit 1
+          fi
+
+      - name: Smoke-test on glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist/gemini-hands:/opt/gemini-hands:ro" almalinux:9 \
+            bash -lc 'cp /opt/gemini-hands /tmp/gemini-hands && chmod +x /tmp/gemini-hands && /tmp/gemini-hands --help >/dev/null'
+          printf '%s\n' '{"code":"print(6 * 7)"}' \
+            | docker run --rm -i -v "$PWD/dist/gemini-hands:/opt/gemini-hands:ro" almalinux:9 \
+              bash -lc 'cp /opt/gemini-hands /tmp/gemini-hands && chmod +x /tmp/gemini-hands && /tmp/gemini-hands --gemini-hands-code-worker' \
+            > worker-glibc.out
+          if ! grep -q '"line": "42"' worker-glibc.out; then
+            echo "glibc 2.34 worker output:" >&2
+            cat worker-glibc.out >&2
             exit 1
           fi
 
@@ -86,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          notes='Single-file builds for Linux (x86_64, aarch64) and macOS (Apple Silicon). chmod +x the file and put it on PATH. Python and uv are not required. Linux x86_64 is built on Ubuntu 22.04; Linux aarch64 on Ubuntu 24.04. The macOS binary is unsigned.'
+          notes='Single-file builds for Linux (x86_64, aarch64) and macOS (Apple Silicon). chmod +x the file and put it on PATH. Python and uv are not required. Linux binaries run on glibc 2.34 or newer. The macOS binary is unsigned.'
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$GH_REPO" --title "$tag" --notes "$notes"
           fi

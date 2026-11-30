@@ -66,7 +66,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-选和这台机器对应的那一个。Linux x86_64 在 Ubuntu 22.04 上构建（glibc 2.35），Linux aarch64 在 Ubuntu 24.04 上构建。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
+选和这台机器对应的那一个。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
 
 从源码跑：
 
