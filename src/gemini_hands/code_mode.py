@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-import textwrap
+import json
+import os
+import signal
+import sys
+import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from pathlib import Path
+from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from gemini_hands._code_worker import validate_code_ast
 from gemini_hands.runtime import Runtime, Session
 
 MAX_CALLS = 64
@@ -15,17 +21,9 @@ MAX_RUNNING = 6
 MAX_DONE_EXECUTIONS = 32
 MAX_LOGS = 200
 MAX_LOG_CHARS = 2000
-
-_TOOL_NAMES = (
-    "read_file",
-    "write_file",
-    "edit_file",
-    "run_command",
-    "manage_task",
-    "list_dir",
-    "grep_search",
-    "find_by_name",
-)
+MAX_EXECUTION_SECONDS = 120.0
+_STREAM_LIMIT = 10 * 1024 * 1024
+_WORKER_SCRIPT = Path(__file__).with_name("_code_worker.py")
 
 
 @dataclass
@@ -39,24 +37,7 @@ class Execution:
     calls: int = 0
     done: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-
-
-class CodeTools:
-    """Tool facade exposed as ``tools`` inside ``execute`` snippets.
-
-    Does not keep direct references to ``Runtime`` or ``Execution`` as
-    instance attributes so user code cannot accidentally or casually mutate
-    server internals.
-    """
-
-    __slots__ = _TOOL_NAMES
-
-    def __init__(self, invoker: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
-        for tool_name in _TOOL_NAMES:
-            async def _call(args: dict[str, Any], _name: str = tool_name) -> dict[str, Any]:
-                return await invoker(_name, args)
-
-            setattr(self, tool_name, _call)
+    process: asyncio.subprocess.Process | None = None
 
 
 async def start_execution(runtime: Runtime, session: Session, code: str, yield_ms: int) -> dict[str, Any]:
@@ -66,7 +47,16 @@ async def start_execution(runtime: Runtime, session: Session, code: str, yield_m
         raise ToolError(f"Already running {MAX_RUNNING} scripts. Poll or cancel one first.")
     execution = Execution(execution_id=uuid.uuid4().hex, session_id=session.session_id)
     runtime.executions[execution.execution_id] = execution
-    execution.task = asyncio.create_task(_run(runtime, session, execution, code))
+
+    try:
+        validate_code_ast(code)
+    except BaseException as error:  # noqa: BLE001
+        execution.status = "failed"
+        execution.error = str(error) or type(error).__name__
+        execution.done.set()
+        return _snapshot(execution)
+
+    execution.task = asyncio.create_task(_run_isolated(runtime, session, execution, code))
     return await _wait(execution, yield_ms)
 
 
@@ -83,6 +73,7 @@ async def poll_execution(
 async def cancel_execution(runtime: Runtime, session: Session, execution_id: str) -> dict[str, Any]:
     execution = _find_execution(runtime, session, execution_id)
     if execution.status == "running":
+        _kill_worker(execution.process)
         if execution.task and not execution.task.done():
             execution.task.cancel()
         execution.status = "cancelled"
@@ -107,37 +98,126 @@ def _prune_finished(runtime: Runtime) -> None:
         del runtime.executions[key]
 
 
-async def _run(runtime: Runtime, session: Session, execution: Execution, code: str) -> None:
-    async def invoke(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        return await _invoke(runtime, session, execution, name, args)
+async def _run_isolated(runtime: Runtime, session: Session, execution: Execution, code: str) -> None:
+    worker_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(_WORKER_SCRIPT),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=worker_env,
+        start_new_session=True,
+        limit=_STREAM_LIMIT,
+    )
+    execution.process = proc
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    write_lock = asyncio.Lock()
+    call_tasks: set[asyncio.Task[None]] = set()
+    deadline = time.monotonic() + MAX_EXECUTION_SECONDS
 
-    tools = CodeTools(invoke)
-    source = "async def __user():\n" + textwrap.indent(code, "    ")
-    namespace: dict[str, Any] = {}
-    logs = execution.logs
-
-    def log(*args: object) -> None:
-        if len(logs) >= MAX_LOGS:
+    async def send_reply(payload: dict[str, Any]) -> None:
+        if proc.stdin is None or proc.stdin.is_closing():
             return
-        line = " ".join(str(arg) for arg in args)
-        if len(line) > MAX_LOG_CHARS:
-            line = line[:MAX_LOG_CHARS] + "…"
-        logs.append(line)
+        raw = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        async with write_lock:
+            try:
+                proc.stdin.write(raw)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+    async def handle_call(req_id: object, name: str, args: object) -> None:
+        reply = await _invoke(runtime, session, execution, name, args)
+        reply["id"] = req_id
+        await send_reply(reply)
 
     try:
-        namespace.update({"tools": tools, "sleep": asyncio.sleep, "print": log})
-        exec(source, namespace, namespace)  # noqa: S102
-        execution.result = await namespace["__user"]()
+        await send_reply({"type": "run", "code": code})
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_worker(proc)
+                if execution.status == "running":
+                    execution.status = "failed"
+                    execution.error = f"execution timed out after {MAX_EXECUTION_SECONDS:g}s"
+                break
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except TimeoutError:
+                _kill_worker(proc)
+                if execution.status == "running":
+                    execution.status = "failed"
+                    execution.error = f"execution timed out after {MAX_EXECUTION_SECONDS:g}s"
+                break
+            if not raw_line:
+                break
+            try:
+                msg = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            kind = msg.get("type")
+            if kind == "log":
+                if len(execution.logs) < MAX_LOGS:
+                    line = str(msg.get("line", ""))
+                    if len(line) > MAX_LOG_CHARS:
+                        line = line[:MAX_LOG_CHARS] + "…"
+                    execution.logs.append(line)
+            elif kind == "call":
+                task = asyncio.create_task(handle_call(msg.get("id"), str(msg.get("name", "")), msg.get("args")))
+                call_tasks.add(task)
+                task.add_done_callback(call_tasks.discard)
+            elif kind == "done":
+                execution.result = msg.get("result")
+                if execution.status == "running":
+                    execution.status = "completed"
+                break
+            elif kind == "error":
+                if execution.status == "running":
+                    execution.status = "failed"
+                    execution.error = str(msg.get("error", "execution failed"))
+                break
+
         if execution.status == "running":
-            execution.status = "completed"
+            stderr_bytes = await proc.stderr.read(4096)
+            detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+            execution.status = "failed"
+            execution.error = detail or "execute worker exited unexpectedly"
     except asyncio.CancelledError:
+        _kill_worker(proc)
         execution.status = "cancelled"
         raise
     except BaseException as error:  # noqa: BLE001
-        execution.status = "failed"
-        execution.error = str(error) or type(error).__name__
+        _kill_worker(proc)
+        if execution.status == "running":
+            execution.status = "failed"
+            execution.error = str(error) or type(error).__name__
     finally:
+        for task in list(call_tasks):
+            task.cancel()
+        if proc.stdin and not proc.stdin.is_closing():
+            proc.stdin.close()
+        if proc.returncode is None:
+            _kill_worker(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except TimeoutError:
+            _kill_worker(proc)
         execution.done.set()
+
+
+def _kill_worker(proc: asyncio.subprocess.Process | None) -> None:
+    if proc is None or proc.returncode is not None or not proc.pid:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        proc.kill()
 
 
 async def _wait(execution: Execution, yield_ms: int) -> dict[str, Any]:
@@ -167,13 +247,21 @@ async def _invoke(
     session: Session,
     execution: Execution,
     name: str,
-    args: dict[str, Any],
+    args: object,
 ) -> dict[str, Any]:
     from gemini_hands.tools import dispatch
 
+    if not isinstance(args, dict):
+        return {"text": f"{name} arguments must be a dict", "isError": True}
+    if name == "run_command" and args.get("Confirm") is not None and args.get("Confirm") is not False:
+        return {
+            "text": "Confirm=true is not allowed inside execute; call run_command directly after user confirmation.",
+            "isError": True,
+        }
+
     execution.calls += 1
     if execution.calls > MAX_CALLS:
-        raise ToolError(f"script exceeded {MAX_CALLS} tool calls")
+        return {"text": f"script exceeded {MAX_CALLS} tool calls", "isError": True, "fatal": True}
     try:
         text = await dispatch(runtime, session, name, args)
     except ToolError as error:

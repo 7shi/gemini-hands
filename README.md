@@ -245,6 +245,7 @@ Files live in `~/.gemini-hands/` (`GEMINI_HANDS_HOME` overrides). If only `~/.ge
 |---|---|
 | `config.json` | Mode, port, workspace, public URL, language |
 | `auth.json` | Owner password `ownerToken` |
+| `oauth.json` | Persisted OAuth clients and tokens (survives restarts, mode `0600`) |
 | `http.json` | Running HTTP process (written on start, removed on exit) |
 | `cloudflared.log` | trycloudflare log |
 | `tailscale.log` | Funnel log |
@@ -267,9 +268,9 @@ Arguments are PascalCase. Paths must be absolute. There is no separate “open w
 
 | Tool | What it does |
 |---|---|
-| `read_file` | Read text. At most 800 lines or 46080 bytes per call; over 100MB or binary is not inlined |
-| `write_file` | Create or overwrite. Existing files need `Overwrite` or `Append` |
-| `edit_file` | Replace every `Target` with `Replacement`; whitespace must match |
+| `read_file` | Read text (with 1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP images up to 5 MB |
+| `write_file` | Create or overwrite a regular file inside `workspace`. Existing files need `Overwrite` or `Append` |
+| `edit_file` | Replace exact `Target` with `Replacement` (requires unique match unless `ReplaceAll: true`) |
 | `list_dir` | List a directory |
 | `grep_search` | Search file contents; regex and case-insensitive flags |
 | `find_by_name` | Glob filenames, e.g. `*.py` |
@@ -286,17 +287,17 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 ## Behavior
 
-**Workspace.** `run_command` starts in `workspace` (home by default). File tools still take absolute paths and may point outside that folder.
+**Workspace.** `workspace` (home by default) is both the starting directory for `run_command` and the directory allowlist for all file and search tools. Paths outside `workspace` (including symlinks pointing outside) and sensitive credential directories (`~/.gemini-hands`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`) are denied.
 
 **Waiting.** Non-daemon commands wait on the server up to `holdMs` (45s default). After that you get a task id; poll with `manage_task` + `Action=status` + `TaskId`.
 
 **Session isolation.** A Gemini session that wrote a path claims it. Another session cannot write that path or a child of it.
 
-**Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. After you agree in the chat, retry the same command with `Confirm: true`.
+**Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. In remote mode, the owner must click **Approve once** on `/web` before retrying with `Confirm: true`; in local / stdio mode, retry with `Confirm: true` after chat confirmation.
 
-**Code Mode.** Use `execute` to touch many files from one async Python snippet calling `tools.*`. At most 64 tool calls, 6 concurrent.
+**Code Mode.** Use `execute` to touch many files from one isolated async Python subprocess calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked.
 
-**OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts. The owner password is only for the approve page.
+**OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The owner password is only for the approve page.
 
 ## Local stdio
 

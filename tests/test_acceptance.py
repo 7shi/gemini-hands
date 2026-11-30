@@ -25,7 +25,7 @@ class AcceptanceTests(unittest.TestCase):
             os.environ["GEMINI_HANDS_HOME"] = home
             self.addCleanup(os.environ.pop, "GEMINI_HANDS_HOME", None)
             port = _free_port()
-            config = parse_config({"connect": "local", "listenPort": port, "holdMs": 2000})
+            config = parse_config({"connect": "local", "listenPort": port, "holdMs": 2000, "workspace": workspace})
             app, _endpoint, runtime = http_app(config)
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
             server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
@@ -41,7 +41,11 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(icon.headers.get_content_type(), "image/png")
 
             target = Path(workspace) / "hello.txt"
-            asyncio.run(_exercise(port, target))
+            image_path = Path(workspace) / "pixel.png"
+            from gemini_hands.branding import icon_png
+
+            image_path.write_bytes(icon_png())
+            asyncio.run(_exercise(port, target, image_path))
 
             login = urllib.request.Request(
                 f"http://127.0.0.1:{port}/web/login",
@@ -76,7 +80,7 @@ def _owner_token(home: str) -> str:
     return quote(raw["ownerToken"], safe="")
 
 
-async def _exercise(port: int, target: Path) -> None:
+async def _exercise(port: int, target: Path, image_path: Path) -> None:
     url = f"http://127.0.0.1:{port}/mcp"
     async with streamable_http_client(url) as (read, write):
         async with ClientSession(read, write) as session:
@@ -89,6 +93,9 @@ async def _exercise(port: int, target: Path) -> None:
             assert "edit_file" in names and "grep_search" in names
             written = await session.call_tool("write_file", {"Path": str(target), "Content": "hello space\n"})
             assert not written.is_error
+            read_img = await session.call_tool("read_file", {"Path": str(image_path)})
+            assert not read_img.is_error
+            assert any(getattr(block, "type", "") == "image" for block in read_img.content)
             edited = await session.call_tool("edit_file", {
                 "Path": str(target), "Target": "hello", "Replacement": "hi",
             })

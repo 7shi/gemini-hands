@@ -6,7 +6,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from gemini_hands.runtime import Runtime, Session, Task, refuse_destructive
+from gemini_hands.runtime import Runtime, Session, Task, destructive_reason, refuse_destructive
 
 MAX_RETURN_BYTES = 10_240
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/sh"
@@ -22,7 +22,7 @@ async def run_command(
 ) -> str:
     if not command.strip():
         raise ToolError("CommandLine is required")
-    refuse_destructive(command, confirm)
+    _check_command_approval(runtime, session, command, confirm)
     clamped = min(10_000, max(500, wait_ms))
     hold = clamped if is_daemon or wait_ms <= 500 else max(clamped, runtime.hold_ms)
     step = session.next_step()
@@ -142,6 +142,23 @@ def _head_tail(text: str) -> str:
     head = encoded[:4000].decode("utf-8", errors="ignore")
     tail = encoded[-4000:].decode("utf-8", errors="ignore")
     return f"{head}\n<truncated>\n{tail}"
+
+
+def _check_command_approval(runtime: Runtime, session: Session, command: str, confirm: bool) -> None:
+    if not runtime.require_web_approval:
+        refuse_destructive(command, confirm, workspace=runtime.workspace)
+        return
+    reason = destructive_reason(command, workspace=runtime.workspace)
+    if not reason:
+        return
+    if confirm and runtime.consume_approval(session.session_id, command):
+        return
+    approval = runtime.request_approval(session.session_id, command, reason)
+    where = runtime.approval_url or "/web"
+    raise ToolError(
+        f"Refused a destructive command ({reason}). The owner must approve request {approval.approval_id} "
+        f"on the audit page ({where}), then retry the same command with Confirm set to true. Command: {command}"
+    )
 
 
 def _workspace(runtime: Runtime) -> Path:

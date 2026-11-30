@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import signal
 import threading
 import time
@@ -10,14 +11,26 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from gemini_hands.config import config_dir
 from gemini_hands.guard import destructive_reason, refuse_destructive
 
-__all__ = ["Activity", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
+__all__ = ["Activity", "Approval", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
 
 MAX_ACTIVITY = 200
 MAX_DONE_TASKS = 20
 MAX_LOCKS = 512
+MAX_APPROVALS = 64
+APPROVAL_TTL_SECONDS = 5 * 60
 SESSION_IDLE_SECONDS = 2 * 60 * 60
+
+_SENSITIVE_HOME_REL = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    ".git-credentials",
+)
 
 
 @dataclass
@@ -28,6 +41,17 @@ class Activity:
     args: str
     output: str
     is_error: bool
+
+
+@dataclass
+class Approval:
+    approval_id: str
+    session_id: str
+    command: str
+    reason: str
+    created_at: str
+    expires_at: float
+    approved: bool = False
 
 
 @dataclass
@@ -60,12 +84,22 @@ class Session:
 
 
 class Runtime:
-    def __init__(self, hold_ms: int, workspace: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        hold_ms: int,
+        workspace: Path | str | None = None,
+        *,
+        require_web_approval: bool = False,
+        approval_url: str | None = None,
+    ) -> None:
         self.hold_ms = hold_ms
         self.workspace = Path(workspace).expanduser() if workspace else Path.home()
+        self.require_web_approval = require_web_approval
+        self.approval_url = approval_url
         self.sessions: dict[str, Session] = {}
         self.activity: list[Activity] = []
         self.executions: dict[str, object] = {}
+        self.approvals: dict[str, Approval] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
 
@@ -79,6 +113,30 @@ class Runtime:
                 self.sessions[session_id] = found
             found.last_seen = now
             return found
+
+    def workspace_root(self) -> Path:
+        return _canonical(self.workspace.expanduser())
+
+    def is_path_allowed(self, path: Path) -> bool:
+        try:
+            self.ensure_allowed_path(path)
+        except ToolError:
+            return False
+        return True
+
+    def ensure_allowed_path(self, path: Path) -> Path:
+        """Ensure ``path`` resolves inside ``self.workspace`` and outside sensitive credential dirs."""
+        resolved = _canonical(path)
+        for denied in _sensitive_paths():
+            if resolved == denied or _is_within(resolved, denied):
+                raise ToolError(f"Access to sensitive path {path} is denied")
+            raw_norm = Path(os.path.normpath(str(path)))
+            if raw_norm == denied or _is_within(raw_norm, denied):
+                raise ToolError(f"Access to sensitive path {path} is denied")
+        root = self.workspace_root()
+        if resolved != root and not _is_within(resolved, root):
+            raise ToolError(f"Path {path} is outside the configured workspace ({root})")
+        return resolved
 
     def lock(self, path: Path) -> threading.Lock:
         key = str(_canonical(path))
@@ -106,6 +164,62 @@ class Runtime:
                             "Work in a different directory, or wait until that session finishes."
                         )
             session.claims.add(target)
+
+    def request_approval(self, session_id: str, command: str, reason: str) -> Approval:
+        now = time.time()
+        with self._guard:
+            self._prune_approvals(now)
+            for item in self.approvals.values():
+                if item.session_id == session_id and item.command == command and not item.approved:
+                    return item
+            if len(self.approvals) >= MAX_APPROVALS:
+                oldest = next(iter(self.approvals))
+                del self.approvals[oldest]
+            approval = Approval(
+                approval_id=secrets.token_urlsafe(9),
+                session_id=session_id,
+                command=command,
+                reason=reason,
+                created_at=time.strftime("%H:%M:%S"),
+                expires_at=now + APPROVAL_TTL_SECONDS,
+            )
+            self.approvals[approval.approval_id] = approval
+            return approval
+
+    def consume_approval(self, session_id: str, command: str) -> bool:
+        now = time.time()
+        with self._guard:
+            self._prune_approvals(now)
+            for key, item in list(self.approvals.items()):
+                if item.session_id == session_id and item.command == command and item.approved:
+                    del self.approvals[key]
+                    return True
+            return False
+
+    def pending_approvals(self) -> list[Approval]:
+        now = time.time()
+        with self._guard:
+            self._prune_approvals(now)
+            return [item for item in self.approvals.values() if not item.approved]
+
+    def decide_approval(self, approval_id: str, *, approve: bool) -> bool:
+        now = time.time()
+        with self._guard:
+            self._prune_approvals(now)
+            item = self.approvals.get(approval_id)
+            if item is None:
+                return False
+            if approve:
+                item.approved = True
+                item.expires_at = now + APPROVAL_TTL_SECONDS
+            else:
+                del self.approvals[approval_id]
+            return True
+
+    def _prune_approvals(self, now: float) -> None:
+        expired = [key for key, item in self.approvals.items() if item.expires_at < now]
+        for key in expired:
+            del self.approvals[key]
 
     def remember_task(self, session: Session, task: Task) -> None:
         """Keep a backgrounded task, dropping the oldest finished ones."""
@@ -149,22 +263,25 @@ class Runtime:
         return found
 
     def kill_task(self, task: Task) -> None:
-        proc = task.process
-        if proc.returncode is None and proc.pid:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                proc.kill()
+        _kill_process(task.process)
         task.status = "CANCELED"
 
     def kill_all(self) -> int:
-        """Kill every command this server started. Used when the server stops."""
+        """Kill every command and code-mode worker this server started."""
         killed = 0
         for task in self.running_tasks():
             self.kill_task(task)
             killed += 1
+        for item in list(self.executions.values()):
+            proc = getattr(item, "process", None)
+            if proc is not None and getattr(proc, "returncode", None) is None:
+                _kill_process(proc)
+                killed += 1
+            if getattr(item, "status", "") == "running":
+                item.status = "cancelled"  # type: ignore[attr-defined]
+                done = getattr(item, "done", None)
+                if done is not None:
+                    done.set()
         return killed
 
     def _drop_idle_sessions(self, now: float, keep: str) -> None:
@@ -178,6 +295,24 @@ class Runtime:
                 continue
             if now - session.last_seen > SESSION_IDLE_SECONDS:
                 del self.sessions[session_id]
+
+
+def _kill_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None and proc.pid:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.kill()
+
+
+def _sensitive_paths() -> list[Path]:
+    home = Path.home()
+    paths = [_canonical(config_dir())]
+    for rel in _SENSITIVE_HOME_REL:
+        paths.append(_canonical(home / rel))
+    return paths
 
 
 def _canonical(path: Path) -> Path:

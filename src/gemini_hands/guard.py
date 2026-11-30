@@ -1,32 +1,109 @@
 """Refuse obviously destructive shell commands until the user confirms.
 
-This is a guard against slips, not a security boundary. Anyone who can run
-commands can also write a script that deletes files. The goal is to catch
-the common forms (``rm -rf ~``, ``mkfs``, ``git reset --hard``) without
-refusing everyday commands such as ``git add .``.
+This guard is fail-closed for command syntax it cannot parse safely (unclosed
+quotes, deep subshell nesting, huge brace expansions, etc.): unparseable
+commands are refused until the caller retries with ``Confirm=true``.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shlex
+from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-# Wrappers that run the next word as the real command.
-_WRAPPERS = {"sudo", "doas", "env", "nohup", "time", "nice", "ionice", "command", "exec", "builtin", "xargs"}
+# Wrappers that execute the following word as the real command.
+_WRAPPERS = {
+    "sudo",
+    "doas",
+    "env",
+    "nohup",
+    "time",
+    "nice",
+    "ionice",
+    "command",
+    "exec",
+    "builtin",
+    "xargs",
+    "timeout",
+    "busybox",
+    "stdbuf",
+    "setsid",
+    "chroot",
+    "unshare",
+    "strace",
+    "ltrace",
+    "caffeinate",
+    "watch",
+}
+_WRAPPER_FLAG_ARGS: dict[str, set[str]] = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-a", "-s"},
+    "watch": {"-n", "--interval"},
+}
+_WRAPPER_POSITIONALS: dict[str, int] = {
+    "timeout": 1,  # timeout [opts] DURATION COMMAND ...
+    "chroot": 1,  # chroot [opts] NEWROOT COMMAND ...
+}
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
-_SEPARATORS = {";", "&&", "||", "|", "&", "|&", "(", ")", "\n"}
+_PIPE_SEPARATORS = {"|", "|&"}
+_CHAIN_SEPARATORS = {";", "&&", "||", "&", "(", ")", "\n"}
+_ALL_SEPARATORS = _PIPE_SEPARATORS | _CHAIN_SEPARATORS
 _POWER = {"shutdown", "reboot", "halt", "poweroff"}
 _DISKUTIL_ERASE = {"erasedisk", "erasevolume", "zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat"}
 _HOME_WORDS = {"~", "$HOME", "${HOME}"}
+_FIND_EXEC_FLAGS = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_DANGEROUS_CMDS = {"rm", "unlink", "shred", "chmod", "chown", "chgrp"}
+_GIT_CMD_CONFIG_KEYS = {
+    "core.sshcommand",
+    "core.editor",
+    "core.pager",
+    "core.fsmonitor",
+    "core.askpass",
+    "sequence.editor",
+    "diff.external",
+    "gpg.program",
+    "sendemail.sendmailcmd",
+}
+_GIT_CMD_CONFIG_SUFFIXES = (".cmd", ".clean", ".smudge", ".textconv")
 _MAX_DEPTH = 4
+_MAX_BRACE_EXPANSIONS = 64
+
+_ANSI_SIMPLE = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+_OCTAL_RE = re.compile(r"[0-7]{1,3}")
+_HEX_RE = re.compile(r"[0-9a-fA-F]{1,2}")
 
 
-def refuse_destructive(command: str, confirm: bool) -> None:
+class _ParseError(ValueError):
+    pass
+
+
+def refuse_destructive(command: str, confirm: bool, workspace: Path | str | None = None) -> None:
     if confirm:
         return
-    reason = destructive_reason(command)
+    reason = destructive_reason(command, workspace=workspace)
     if reason:
         raise ToolError(
             f"Refused a destructive command ({reason}). Ask the user in the chat, then retry the same "
@@ -34,45 +111,316 @@ def refuse_destructive(command: str, confirm: bool) -> None:
         )
 
 
-def destructive_reason(command: str, depth: int = 0) -> str | None:
-    """Return a short reason when ``command`` looks destructive, else ``None``."""
+def destructive_reason(command: str, depth: int = 0, workspace: Path | str | None = None) -> str | None:
+    """Return a short reason when ``command`` looks destructive or cannot be parsed safely."""
     if depth > _MAX_DEPTH:
-        return None
-    for words in _segments(command):
-        reason = _check(words, depth)
+        return "command nesting too deep to inspect safely"
+    base = Path(workspace).expanduser() if workspace is not None else None
+    try:
+        normalized = _expand_ansi_c_quotes(command)
+        substitutions = _extract_substitutions(normalized)
+        pipelines = _pipelines(normalized)
+    except _ParseError as error:
+        return f"command syntax could not be parsed safely ({error})"
+
+    for inner in substitutions:
+        reason = destructive_reason(inner, depth + 1, workspace=base)
         if reason:
             return reason
+
+    try:
+        for pipeline in pipelines:
+            for stage_index, words in enumerate(pipeline):
+                upstream = pipeline[:stage_index]
+                reason = _check(words, depth, base, upstream=upstream)
+                if reason:
+                    return reason
+    except _ParseError as error:
+        return f"command syntax could not be parsed safely ({error})"
     return None
 
 
-def _segments(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command.replace("\r", " "), posix=True, punctuation_chars=";&|()")
+def _expand_ansi_c_quotes(command: str) -> str:
+    """Decode bash/zsh ANSI-C ``$'...'`` quotes outside quotes into safe single-quoted text."""
+    out: list[str] = []
+    i = 0
+    n = len(command)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = command[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "'":
+            decoded, end = _decode_ansi_c(command, i + 2)
+            out.append(shlex.quote(decoded))
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    if in_single or in_double:
+        raise _ParseError("unclosed quote")
+    return "".join(out)
+
+
+def _decode_c_escapes(text: str) -> str:
+    """Decode printf / echo -e backslash escapes so ``/\\n`` and ``\\x2f`` are visible."""
+    decoded, _end = _decode_ansi_c(text, 0, stop_quote=False)
+    return decoded
+
+
+def _decode_ansi_c(text: str, start: int, *, stop_quote: bool = True) -> tuple[str, int]:
+    chars: list[str] = []
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if stop_quote and ch == "'":
+            return "".join(chars), i + 1
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                if stop_quote:
+                    raise _ParseError("unterminated ANSI-C escape")
+                chars.append("\\")
+                break
+            esc = text[i]
+            if esc in _ANSI_SIMPLE:
+                chars.append(_ANSI_SIMPLE[esc])
+                i += 1
+                continue
+            if esc == "x":
+                match = _HEX_RE.match(text, i + 1)
+                if not match:
+                    raise _ParseError("invalid hex escape in ANSI-C quote")
+                chars.append(chr(int(match.group(0), 16)))
+                i = match.end()
+                continue
+            if esc in {"u", "U"}:
+                width = 4 if esc == "u" else 8
+                hex_part = text[i + 1 : i + 1 + width]
+                if not hex_part or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    raise _ParseError("invalid unicode escape in ANSI-C quote")
+                codepoint = int(hex_part, 16)
+                if codepoint > 0x10FFFF:
+                    raise _ParseError("unicode escape out of range")
+                chars.append(chr(codepoint))
+                i += 1 + len(hex_part)
+                continue
+            if "0" <= esc <= "7":
+                match = _OCTAL_RE.match(text, i)
+                assert match is not None
+                chars.append(chr(int(match.group(0), 8) & 0xFF))
+                i = match.end()
+                continue
+            if esc == "c" and i + 1 < n:
+                chars.append(chr(ord(text[i + 1].upper()) ^ 0x40))
+                i += 2
+                continue
+            chars.append("\\" + esc)
+            i += 1
+            continue
+        chars.append(ch)
+        i += 1
+    if stop_quote:
+        raise _ParseError("unterminated ANSI-C quote")
+    return "".join(chars), n
+
+
+def _extract_substitutions(command: str) -> list[str]:
+    """Extract backtick `` `...` `` and ``$(...)`` subcommands outside single quotes."""
+    found: list[str] = []
+    i = 0
+    n = len(command)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = command[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if not in_double and ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "`":
+            inner, end = _read_backtick(command, i + 1, in_double=in_double)
+            found.append(inner)
+            i = end
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            inner, end = _read_dollar_paren(command, i + 2)
+            found.append(inner)
+            i = end
+            continue
+        i += 1
+    return found
+
+
+def _read_backtick(text: str, start: int, *, in_double: bool) -> tuple[str, int]:
+    buf: list[str] = []
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in {"$", "`", "\\"} or (in_double and nxt == '"'):
+                buf.append(nxt)
+            else:
+                buf.append(ch)
+                buf.append(nxt)
+            i += 2
+            continue
+        if ch == "`":
+            return "".join(buf), i + 1
+        buf.append(ch)
+        i += 1
+    raise _ParseError("unterminated backtick substitution")
+
+
+def _read_dollar_paren(text: str, start: int) -> tuple[str, int]:
+    i = start
+    n = len(text)
+    depth = 1
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:i], i + 1
+        i += 1
+    raise _ParseError("unterminated $(...) substitution")
+
+
+def _pipelines(command: str) -> list[list[list[str]]]:
+    """Tokenize ``command`` into chains of pipelines: ``[[stage1, stage2], ...]``."""
+    lexer = shlex.shlex(command.replace("\r", "\n"), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
         tokens = list(lexer)
-    except ValueError:
-        tokens = command.split()
-    segments: list[list[str]] = [[]]
+    except ValueError as error:
+        raise _ParseError(str(error)) from error
+
+    pipelines: list[list[list[str]]] = [[[]]]
     for token in tokens:
-        if token in _SEPARATORS or (token and set(token) <= set(";&|()")):
-            segments.append([])
+        if token in _PIPE_SEPARATORS:
+            if pipelines[-1][-1]:
+                pipelines[-1].append([])
             continue
-        segments[-1].append(token)
-    return [segment for segment in segments if segment]
+        if token in _CHAIN_SEPARATORS or (token and set(token) <= set(";&|()\n")):
+            if pipelines[-1][-1]:
+                pipelines.append([[]])
+            continue
+        pipelines[-1][-1].append(token)
+    cleaned: list[list[list[str]]] = []
+    for pipeline in pipelines:
+        stages = [stage for stage in pipeline if stage]
+        if stages:
+            cleaned.append(stages)
+    return cleaned
 
 
-def _check(words: list[str], depth: int) -> str | None:
-    words = _strip_wrappers(words)
+def _check(
+    words: list[str],
+    depth: int,
+    workspace: Path | None,
+    *,
+    upstream: list[list[str]] | None = None,
+) -> str | None:
+    words, extra_scripts, used_xargs, xargs_replace = _strip_wrappers(words)
+    for script in extra_scripts:
+        reason = destructive_reason(script, depth + 1, workspace=workspace)
+        if reason:
+            return reason
     if not words:
         return None
-    name = os.path.basename(words[0])
+
+    # Expand command-name brace lists (e.g. ``{rm,echo} -rf /``).
+    cmd_variants = _expand_braces(words[0])
+    if len(cmd_variants) > 1:
+        for variant in cmd_variants:
+            reason = _check([variant, *words[1:]], depth + 1, workspace, upstream=upstream)
+            if reason:
+                return reason
+        return None
+
+    name = os.path.basename(cmd_variants[0])
     args = words[1:]
+
+    if used_xargs and upstream:
+        reason = _check_xargs_pipeline(name, args, xargs_replace, upstream, depth, workspace)
+        if reason:
+            return reason
 
     if name in _SHELLS or name == "eval":
         inner = _inline_script(name, args)
         if inner is not None:
-            return destructive_reason(inner, depth + 1)
+            return destructive_reason(inner, depth + 1, workspace=workspace)
         return None
     if name.startswith("mkfs") or name in {"wipefs", "fdisk", "sfdisk", "parted"}:
         return f"{name} rewrites disks"
@@ -82,33 +430,173 @@ def _check(words: list[str], depth: int) -> str | None:
         return "dd writes raw data"
     if name == "diskutil" and any(arg.lower() in _DISKUTIL_ERASE for arg in args):
         return "diskutil erases a disk"
-    if name == "rm" and _has_flag(args, "r", "recursive") and _dangerous_targets(args):
+    if name == "rm" and _has_flag(args, "r", "recursive") and _dangerous_targets(args, workspace):
         return "recursive rm on a top-level or home path"
-    if name in {"chmod", "chown", "chgrp"} and _has_flag(args, "R", "recursive") and _dangerous_targets(args):
+    if name in {"chmod", "chown", "chgrp"} and _has_flag(args, "R", "recursive") and _dangerous_targets(args, workspace):
         return f"recursive {name} on a top-level or home path"
-    if name == "find" and "-delete" in args and _dangerous_targets(_find_roots(args)):
-        return "find -delete on a top-level or home path"
+    if name == "find":
+        return _find_reason(args, depth, workspace)
     if name == "git":
-        return _git_reason(args)
+        return _git_reason(args, depth, workspace)
     return None
 
 
-def _strip_wrappers(words: list[str]) -> list[str]:
+def _check_xargs_pipeline(
+    name: str,
+    args: list[str],
+    replace_str: str | None,
+    upstream: list[list[str]],
+    depth: int,
+    workspace: Path | None,
+) -> str | None:
+    is_recursive_rm = name == "rm" and _has_flag(args, "r", "recursive")
+    is_recursive_perm = name in {"chmod", "chown", "chgrp"} and _has_flag(args, "R", "recursive")
+    is_plain_rm = name in _FIND_DANGEROUS_CMDS
+
+    if not (is_recursive_rm or is_recursive_perm or is_plain_rm):
+        return None
+
+    # Inspect upstream pipeline producers.
+    resolved_targets: list[str] = []
+    has_dangerous_find = False
+    opaque_upstream = False
+
+    for stage in upstream:
+        stripped, _extra, _ux, _xr = _strip_wrappers(stage)
+        if not stripped:
+            opaque_upstream = True
+            continue
+        producer = os.path.basename(stripped[0])
+        pargs = stripped[1:]
+        if producer in {"echo", "printf"}:
+            decode_escapes = producer == "printf" or (
+                producer == "echo" and any(arg == "-e" for arg in pargs)
+            )
+            start = 1 if producer == "printf" and pargs and "%" in pargs[0] else 0
+            for raw_arg in pargs[start:]:
+                if producer == "echo" and raw_arg in {"-n", "-e", "-E"}:
+                    continue
+                text = _decode_c_escapes(raw_arg) if decode_escapes else raw_arg
+                for piece in re.split(r"[\s\x00]+", text):
+                    if piece:
+                        resolved_targets.append(piece)
+        elif producer == "find":
+            roots = _find_roots(pargs)
+            resolved_targets.extend(roots)
+            if _dangerous_targets(roots, workspace):
+                has_dangerous_find = True
+        else:
+            opaque_upstream = True
+
+    if is_plain_rm and has_dangerous_find:
+        return f"piped find on a top-level or home path into xargs {name}"
+
+    if is_recursive_rm or is_recursive_perm:
+        if resolved_targets:
+            substituted: list[str] = []
+            if replace_str is not None:
+                for target in resolved_targets:
+                    substituted.extend(arg.replace(replace_str, target) for arg in args)
+            else:
+                substituted = [*args, *resolved_targets]
+            if _dangerous_targets(substituted, workspace):
+                return f"piped xargs {name} on a top-level or home path"
+        if opaque_upstream:
+            return f"piped xargs recursive {name} with dynamic stdin targets"
+    return None
+
+
+def _find_reason(args: list[str], depth: int, workspace: Path | None) -> str | None:
+    roots = _find_roots(args)
+    dangerous_root = _dangerous_targets(roots, workspace)
+    if "-delete" in args and dangerous_root:
+        return "find -delete on a top-level or home path"
+
+    for subcmd in _find_exec_commands(args):
+        stripped, _extra, _ux, _xr = _strip_wrappers(subcmd)
+        if stripped:
+            exec_name = os.path.basename(stripped[0])
+            if dangerous_root and exec_name in _FIND_DANGEROUS_CMDS:
+                return f"find -exec {exec_name} on a top-level or home path"
+            if dangerous_root and exec_name in _SHELLS:
+                return f"find -exec {exec_name} on a top-level or home path"
+        # Substitute ``{}`` with each root and recursively check the exec command.
+        if any("{}" in token for token in subcmd):
+            for root in roots:
+                concrete = [token.replace("{}", root) for token in subcmd]
+                reason = _check(concrete, depth + 1, workspace)
+                if reason:
+                    return reason
+        else:
+            reason = _check(subcmd, depth + 1, workspace)
+            if reason:
+                return reason
+    return None
+
+
+def _find_exec_commands(args: list[str]) -> list[list[str]]:
+    commands: list[list[str]] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        if args[i] in _FIND_EXEC_FLAGS:
+            i += 1
+            sub: list[str] = []
+            while i < n and args[i] not in {";", "+"}:
+                sub.append(args[i])
+                i += 1
+            if sub:
+                commands.append(sub)
+        i += 1
+    return commands
+
+
+def _strip_wrappers(words: list[str]) -> tuple[list[str], list[str], bool, str | None]:
     index = 0
+    extra_scripts: list[str] = []
+    used_xargs = False
+    xargs_replace: str | None = None
     while index < len(words):
         word = words[index]
         if "=" in word and not word.startswith("-") and word.split("=", 1)[0].isidentifier():
             index += 1  # FOO=bar command
             continue
-        if os.path.basename(word) in _WRAPPERS:
+        wrapper = os.path.basename(word)
+        if wrapper in _WRAPPERS:
+            if wrapper == "xargs":
+                used_xargs = True
             index += 1
+            flag_args = _WRAPPER_FLAG_ARGS.get(wrapper, set())
             while index < len(words) and words[index].startswith("-"):
-                index += 1  # sudo -u root, env -i, nice -n 5 (value is skipped below)
-                if index < len(words) and words[index - 1] in {"-u", "-n", "-g", "-c"} and not words[index].startswith("-"):
+                flag = words[index]
+                index += 1
+                if flag == "--":
+                    break
+                if wrapper == "xargs" and flag.startswith("-I") and len(flag) > 2:
+                    xargs_replace = flag[2:]
+                    continue
+                if wrapper == "xargs" and flag.startswith("--replace="):
+                    xargs_replace = flag.split("=", 1)[1]
+                    continue
+                if wrapper == "xargs" and flag in {"-i", "--replace"}:
+                    xargs_replace = "{}"
+                    continue
+                if wrapper == "env" and flag.startswith("--split-string="):
+                    extra_scripts.append(flag.split("=", 1)[1])
+                    continue
+                if flag in flag_args and index < len(words):
+                    if wrapper == "env" and flag in {"-S", "--split-string"}:
+                        extra_scripts.append(words[index])
+                    if wrapper == "xargs" and flag == "-I":
+                        xargs_replace = words[index]
+                    index += 1
+            positionals = _WRAPPER_POSITIONALS.get(wrapper, 0)
+            for _ in range(positionals):
+                if index < len(words):
                     index += 1
             continue
         break
-    return words[index:]
+    return words[index:], extra_scripts, used_xargs, xargs_replace
 
 
 def _inline_script(name: str, args: list[str]) -> str | None:
@@ -121,21 +609,85 @@ def _inline_script(name: str, args: list[str]) -> str | None:
 
 
 def _has_flag(args: list[str], short: str, long: str) -> bool:
-    for arg in args:
-        if arg == "--":
+    for raw_arg in args:
+        if raw_arg == "--":
             break
-        if arg == f"--{long}":
-            return True
-        if arg.startswith("-") and not arg.startswith("--") and short.lower() in arg[1:].lower():
-            return True
+        for arg in _expand_braces(raw_arg):
+            if arg == f"--{long}":
+                return True
+            if arg.startswith("-") and not arg.startswith("--") and short.lower() in arg[1:].lower():
+                return True
     return False
 
 
-def _dangerous_targets(args: list[str]) -> bool:
-    return any(_is_dangerous_path(arg) for arg in args if not arg.startswith("-") or arg == "-")
+def _dangerous_targets(args: list[str], workspace: Path | None) -> bool:
+    after_double_dash = False
+    for raw_arg in args:
+        if not after_double_dash and raw_arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and raw_arg.startswith("-") and raw_arg != "-":
+            continue
+        for expanded in _expand_braces(raw_arg):
+            if _is_dangerous_path(expanded, workspace):
+                return True
+    return False
 
 
-def _is_dangerous_path(raw: str) -> bool:
+def _expand_braces(word: str) -> list[str]:
+    """Expand bash/zsh comma brace expressions such as ``{~,/tmp}`` or ``/{etc,tmp}``."""
+    results = _expand_braces_inner(word)
+    if len(results) > _MAX_BRACE_EXPANSIONS:
+        raise _ParseError("brace expansion too large to inspect safely")
+    return results
+
+
+def _expand_braces_inner(word: str) -> list[str]:
+    n = len(word)
+    i = 0
+    while i < n:
+        ch = word[i]
+        if ch == "{" and (i == 0 or word[i - 1] != "$"):
+            match = _split_brace_group(word, i)
+            if match is not None:
+                options, end = match
+                prefix = word[:i]
+                suffix = word[end:]
+                expanded: list[str] = []
+                for option in options:
+                    for item in _expand_braces_inner(prefix + option + suffix):
+                        expanded.append(item)
+                        if len(expanded) > _MAX_BRACE_EXPANSIONS:
+                            raise _ParseError("brace expansion too large to inspect safely")
+                return expanded
+        i += 1
+    return [word]
+
+
+def _split_brace_group(word: str, open_index: int) -> tuple[list[str], int] | None:
+    depth = 0
+    parts: list[str] = []
+    start = open_index + 1
+    has_comma = False
+    for i in range(open_index, len(word)):
+        ch = word[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                if not has_comma:
+                    return None
+                parts.append(word[start:i])
+                return parts, i + 1
+        elif ch == "," and depth == 1:
+            has_comma = True
+            parts.append(word[start:i])
+            start = i + 1
+    return None
+
+
+def _is_dangerous_path(raw: str, workspace: Path | None = None) -> bool:
     text = raw.strip()
     if not text:
         return False
@@ -147,19 +699,57 @@ def _is_dangerous_path(raw: str) -> bool:
         text = text[:-2] or "/"
     if text in {"/", "*", ".", ".."} or text in _HOME_WORDS:
         return True
-    for home in _HOME_WORDS:
+
+    # Handle tilde expansions: ~, ~user (e.g. ~root, ~opc), ~+, ~-.
+    if text.startswith("~"):
+        head, sep, rest = text.partition("/")
+        if head == "~+":
+            if not sep or rest in {"", "*"}:
+                return True
+            return _is_dangerous_path(rest, workspace)
+        if head == "~-":
+            if not sep or rest in {"", "*"}:
+                return True
+            norm_rest = os.path.normpath(rest)
+            return norm_rest in {".", "..", "*"} or norm_rest.startswith("../")
+        # ~ or ~<username>
+        if not sep or rest in {"", "*"}:
+            return True
+        norm_rest = os.path.normpath(rest)
+        return norm_rest in {".", "..", "*"} or norm_rest.startswith("../")
+
+    for home in ("$HOME", "${HOME}"):
         if text.startswith(home + "/"):
             rest = text[len(home) + 1 :]
             if rest in {"", "*"}:
                 return True
             norm = os.path.normpath(rest)
             return norm in {".", "..", "*"} or norm.startswith("../")
+
     if text.startswith("/"):
-        parts = [part for part in os.path.normpath(text).split("/") if part]
-        if len(parts) <= 1:
-            return True  # /usr, /etc, /home, /Users
-        return len(parts) == 2 and parts[0] in {"home", "Users"}  # someone's home directory
+        return _is_dangerous_absolute(text)
+    norm = os.path.normpath(text)
+    if norm in {"/", ".", "..", "*"}:
+        return True
+    parts = norm.split("/")
+    if all(part == ".." for part in parts):
+        return True
+    if norm.startswith("../"):
+        base = workspace if workspace is not None else Path.home()
+        resolved = os.path.normpath(os.path.join(str(base), norm))
+        if _is_dangerous_absolute(resolved):
+            return True
     return False
+
+
+def _is_dangerous_absolute(path: str) -> bool:
+    normalized = os.path.normpath(path)
+    parts = [part for part in normalized.split("/") if part]
+    if len(parts) <= 1:
+        return True  # /, /usr, /etc, /home, /Users
+    if len(parts) == 2 and parts[0] in {"home", "Users"}:
+        return True  # someone's home directory
+    return normalized == os.path.normpath(str(Path.home()))
 
 
 def _find_roots(args: list[str]) -> list[str]:
@@ -171,10 +761,23 @@ def _find_roots(args: list[str]) -> list[str]:
     return roots or ["."]
 
 
-def _git_reason(args: list[str]) -> str | None:
+def _git_reason(args: list[str], depth: int, workspace: Path | None) -> str | None:
     rest = list(args)
     while rest and rest[0].startswith("-"):
-        rest = rest[2:] if rest[0] in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"} else rest[1:]
+        flag = rest[0]
+        if flag == "-c" and len(rest) >= 2:
+            reason = _git_config_reason(rest[1], depth, workspace)
+            if reason:
+                return reason
+            rest = rest[2:]
+            continue
+        if flag.startswith("-c") and len(flag) > 2:
+            reason = _git_config_reason(flag[2:], depth, workspace)
+            if reason:
+                return reason
+            rest = rest[1:]
+            continue
+        rest = rest[2:] if flag in {"-C", "--git-dir", "--work-tree", "--namespace"} else rest[1:]
     if not rest:
         return None
     sub, tail = rest[0], rest[1:]
@@ -188,4 +791,23 @@ def _git_reason(args: list[str]) -> str | None:
         return "git push --force rewrites remote history"
     if sub == "push" and any(arg.startswith("+") for arg in tail):
         return "git push +ref rewrites remote history"
+    return None
+
+
+def _git_config_reason(pair: str, depth: int, workspace: Path | None) -> str | None:
+    key, sep, value = pair.partition("=")
+    if not sep:
+        return None
+    lowered_key = key.strip().lower()
+    val = value.strip()
+    if val.startswith("!"):
+        return destructive_reason(val[1:], depth + 1, workspace=workspace)
+    if lowered_key.startswith("alias."):
+        return destructive_reason(f"git {val}", depth + 1, workspace=workspace)
+    if (
+        lowered_key in _GIT_CMD_CONFIG_KEYS
+        or lowered_key.startswith("pager.")
+        or lowered_key.endswith(_GIT_CMD_CONFIG_SUFFIXES)
+    ):
+        return destructive_reason(val, depth + 1, workspace=workspace)
     return None

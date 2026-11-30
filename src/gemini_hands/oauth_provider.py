@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import html
+import json
+import os
 import re
 import secrets
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 from mcp.server.auth.provider import (
@@ -56,17 +61,26 @@ class _Pending:
 
 
 class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
-    def __init__(self, owner_token: str, resource_urls: set[str], approval_base_url: str, grace_seconds: int = 300) -> None:
+    def __init__(
+        self,
+        owner_token: str,
+        resource_urls: set[str],
+        approval_base_url: str,
+        grace_seconds: int = 300,
+        state_path: Path | None = None,
+    ) -> None:
         self.owner_token = owner_token
         self.resource_urls = resource_urls
         self.approval_base_url = approval_base_url.rstrip("/")
         self.grace_seconds = grace_seconds
+        self.state_path = state_path
         self.clients: dict[str, OAuthClientInformationFull] = {}
         self.pending: dict[str, _Pending] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.access_tokens: dict[str, AccessToken] = {}
         self.refresh_tokens: dict[str, RefreshToken] = {}
         self.grace: dict[str, _Grace] = {}
+        self._load_state()
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         return self.clients.get(client_id)
@@ -78,9 +92,13 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             if not redirect_allowed(str(uri)):
                 raise RegistrationError("invalid_redirect_uri", f"Redirect host is not allowed: {uri}")
         if client_info.client_id not in self.clients and len(self.clients) >= MAX_CLIENTS:
-            oldest = next(iter(self.clients))
-            del self.clients[oldest]
+            self._prune_pending()
+            self._prune_codes()
+            self._prune_tokens()
+            if not self._evict_idle_client():
+                raise RegistrationError("invalid_client_metadata", "Client registration limit reached")
         self.clients[client_info.client_id] = client_info
+        self._save_state()
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         if not redirect_allowed(str(params.redirect_uri)):
@@ -89,8 +107,10 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             raise AuthorizeError("invalid_target", "Unknown OAuth resource")
         self._prune_pending()
         if len(self.pending) >= MAX_PENDING:
-            oldest = next(iter(self.pending))
-            del self.pending[oldest]
+            raise AuthorizeError(
+                "temporarily_unavailable",
+                "Too many pending authorization requests; try again later",
+            )
         txn = secrets.token_urlsafe(24)
         self.pending[txn] = _Pending(client=client, params=params, expires_at=time.time() + PENDING_TTL)
         return f"{self.approval_base_url}/oauth/approve?txn={txn}"
@@ -218,6 +238,7 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         else:
             self.refresh_tokens.pop(token.token, None)
             self.grace.pop(token.token, None)
+        self._save_state()
 
     def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
         self._prune_tokens()
@@ -240,6 +261,7 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             resource=resource,
             subject="owner",
         )
+        self._save_state()
         return OAuthToken(
             access_token=access,
             token_type="Bearer",
@@ -247,6 +269,21 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             scope=" ".join(scopes),
             refresh_token=refresh,
         )
+
+    def _evict_idle_client(self) -> bool:
+        """Drop the oldest client that has no active tokens, codes, or pending approvals."""
+        active = {
+            *(item.client_id for item in self.access_tokens.values()),
+            *(item.client_id for item in self.refresh_tokens.values()),
+            *(item.token.client_id for item in self.grace.values()),
+            *(item.client_id for item in self.codes.values()),
+            *(item.client.client_id for item in self.pending.values() if item.client.client_id),
+        }
+        for client_id in list(self.clients):
+            if client_id not in active:
+                del self.clients[client_id]
+                return True
+        return False
 
     def _prune_pending(self) -> None:
         now = time.time()
@@ -276,6 +313,60 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         expired = [key for key, item in self.grace.items() if item.until < now]
         for key in expired:
             del self.grace[key]
+
+    def _load_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        now = int(time.time())
+        for cid, data in (raw.get("clients") or {}).items():
+            try:
+                client = OAuthClientInformationFull.model_validate(data)
+            except Exception:  # noqa: BLE001
+                continue
+            self.clients[str(cid)] = client
+        for tok, data in (raw.get("access_tokens") or {}).items():
+            try:
+                access = AccessToken.model_validate(data)
+            except Exception:  # noqa: BLE001
+                continue
+            if access.expires_at is None or access.expires_at >= now:
+                self.access_tokens[str(tok)] = access
+        for tok, data in (raw.get("refresh_tokens") or {}).items():
+            try:
+                refresh = RefreshToken.model_validate(data)
+            except Exception:  # noqa: BLE001
+                continue
+            if refresh.expires_at is None or refresh.expires_at >= now:
+                self.refresh_tokens[str(tok)] = refresh
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        payload = {
+            "clients": {cid: c.model_dump(mode="json") for cid, c in self.clients.items()},
+            "access_tokens": {tok: a.model_dump(mode="json") for tok, a in self.access_tokens.items()},
+            "refresh_tokens": {tok: r.model_dump(mode="json") for tok, r in self.refresh_tokens.items()},
+        }
+        self.state_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix=f".{self.state_path.name}.", suffix=".tmp", dir=self.state_path.parent)
+        try:
+            os.chmod(temp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, self.state_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+            raise
 
 
 def redirect_allowed(uri: str) -> bool:

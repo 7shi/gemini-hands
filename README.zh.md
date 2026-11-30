@@ -245,6 +245,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 |---|---|
 | `config.json` | 接法、端口、工作目录、公网地址、语言 |
 | `auth.json` | 主人密码 `ownerToken` |
+| `oauth.json` | 持久化的 OAuth 客户端和令牌（重启不掉线，`0600` 权限） |
 | `http.json` | 正在跑的 HTTP 进程（启动时写，退出时删） |
 | `cloudflared.log` | trycloudflare 日志 |
 | `tailscale.log` | Funnel 日志 |
@@ -267,9 +268,9 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 | 工具 | 作用 |
 |---|---|
-| `read_file` | 读文本。单次最多 800 行或 46080 字节；超过 100MB 或二进制不内联 |
-| `write_file` | 创建或覆盖。已存在时要 `Overwrite` 或 `Append` |
-| `edit_file` | 把每一处 `Target` 换成 `Replacement`，空白必须一致 |
+| `read_file` | 读工作目录内文本（带 1-based 行号，单次最多 800 行 / 46080 字节）或内联 PNG/JPEG/GIF/WebP 图片（≤5MB） |
+| `write_file` | 在工作目录内创建或覆盖普通文件。已存在时要 `Overwrite` 或 `Append` |
+| `edit_file` | 精确替换 `Target` 为 `Replacement`（默认要求唯一匹配，全部替换需 `ReplaceAll: true`） |
 | `list_dir` | 列目录 |
 | `grep_search` | 搜文件内容，可正则、可忽略大小写 |
 | `find_by_name` | 按 glob 找文件名，例如 `*.py` |
@@ -286,17 +287,17 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 ## 行为约定
 
-**工作目录。** `run_command` 的 cwd 是 `workspace`，默认家目录。读写文件仍用绝对路径，可以指向工作目录之外。
+**工作目录。** `workspace`（默认家目录）既是 `run_command` 的起始目录，也是所有文件与搜索工具的目录白名单。工作目录之外的路径（包括指向外部的符号链接）以及敏感凭据目录（`~/.gemini-hands`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`）均会被拒绝。
 
 **等待。** 非守护命令在服务端等到结束，最长约 `holdMs`（默认 45 秒）。超时返回 task id，再用 `manage_task` + `Action=status` + `TaskId`。
 
 **会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
 
-**破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。对话里同意后，同一条命令加 `Confirm: true` 再试。
+**破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。远程模式下必须由主人在 `/web` 审计页点击「批准一次」后再带 `Confirm: true` 重试；本机 / stdio 模式在对话确认后带 `Confirm: true` 重试。
 
-**Code Mode。** 一次改很多文件用 `execute`，在 async Python 里调 `tools.*`。单次最多 64 次工具调用，最多 6 个并发。
+**Code Mode。** 一次改很多文件用 `execute`，在独立子进程的受限 async Python 环境里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。
 
-**OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册。主人密码只用于授权页。
+**OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。主人密码只用于授权页。
 
 ## 本机 stdio
 

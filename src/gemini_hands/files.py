@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -10,7 +11,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 MAX_LINES = 800
 MAX_BYTES = 46_080
 MAX_FILE_BYTES = 100 * 1024 * 1024
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _BOM = b"\xef\xbb\xbf"
+_IMAGE_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
 
 def _read_umask() -> int:
@@ -60,7 +69,9 @@ def read_file(path: Path, start_line: int | None, end_line: int | None, byte_off
     if len(chosen) > MAX_LINES:
         chosen = chosen[:MAX_LINES]
         limited = True
-    body = "\n".join(chosen)
+    first_line = start + 1
+    numbered = [f"{first_line + idx}: {line}" for idx, line in enumerate(chosen)]
+    body = "\n".join(numbered)
     encoded = body.encode("utf-8")
     offset = byte_offset or 0
     if offset:
@@ -72,39 +83,63 @@ def read_file(path: Path, start_line: int | None, end_line: int | None, byte_off
         raw = _trim_utf8_bytes(raw_body, MAX_BYTES)
         body = raw.decode("utf-8", errors="replace")
         truncated = True
-    header = f"{len(chosen)} lines from {path}"
+    if chosen:
+        last_line = first_line + len(chosen) - 1
+        header = f"Lines {first_line}-{last_line} of {len(lines)} from {path}"
+    else:
+        header = f"0 lines from {path} ({len(lines)} total)"
     if limited or truncated:
         header += ". Truncated; call read_file again with StartLine or ByteOffset to continue."
     return f"{header}\n{body}"
 
 
+def read_image(path: Path) -> tuple[str, bytes] | None:
+    """Return ``(mime_type, raw_bytes)`` if ``path`` is a supported image within size limits."""
+    mime = _IMAGE_MIMES.get(path.suffix.lower())
+    if mime is None:
+        return None
+    if not path.exists() or path.is_dir() or not path.is_file():
+        return None
+    size = path.stat().st_size
+    if size <= 0 or size > MAX_IMAGE_BYTES:
+        return None
+    data = path.read_bytes()
+    if not _matches_image_magic(mime, data):
+        return None
+    return mime, data
+
+
+def _matches_image_magic(mime: str, data: bytes) -> bool:
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
 def write_file(path: Path, content: str, overwrite: bool, append: bool) -> str:
     if overwrite and append:
         raise ToolError("Overwrite and Append cannot both be true")
-    if path.exists() and path.is_dir():
-        raise ToolError("path is a directory, not a file")
-    if path.exists() and not overwrite and not append:
+    st = _ensure_regular_if_exists(path)
+    if st is not None and not overwrite and not append:
         raise ToolError("file already exists. Set Overwrite or Append to true")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode("utf-8")
-    if append and path.exists():
-        prefix = b""
-        if path.stat().st_size:
-            with path.open("rb") as handle:
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":
-                    prefix = b"\n"
-        with path.open("ab") as handle:
-            handle.write(prefix + data)
-    else:
-        atomic_write(path, data)
+    if append and st is not None:
+        size = _append_regular(path, data)
+        return f"Wrote {path} ({size} bytes)"
+    atomic_write(path, data)
     return f"Wrote {path} ({path.stat().st_size} bytes)"
 
 
-def edit_file(path: Path, target: str, replacement: str) -> str:
+def edit_file(path: Path, target: str, replacement: str, replace_all: bool = False) -> str:
     if not target:
         raise ToolError("Target must not be empty")
-    if not path.is_file():
+    if _ensure_regular_if_exists(path) is None:
         raise ToolError("file does not exist")
     raw = path.read_bytes()
     bom = _BOM if raw.startswith(_BOM) else b""
@@ -116,10 +151,18 @@ def edit_file(path: Path, target: str, replacement: str) -> str:
         count = normalized.count(needle)
         if count == 0:
             raise ToolError("target was not found in the file")
+        if count > 1 and not replace_all:
+            raise ToolError(
+                f"target matched {count} times in {path}; include more surrounding context or set ReplaceAll to true"
+            )
         updated = normalized.replace(needle, replacement.replace("\r\n", "\n"))
         if "\r\n" in original:
             updated = updated.replace("\n", "\r\n")
     else:
+        if count > 1 and not replace_all:
+            raise ToolError(
+                f"target matched {count} times in {path}; include more surrounding context or set ReplaceAll to true"
+            )
         updated = original.replace(target, replacement)
     atomic_write(path, bom + updated.encode("utf-8"))
     return f"Replaced {count} occurrence(s) in {path}"
@@ -129,9 +172,11 @@ def atomic_write(path: Path, data: bytes) -> None:
     """Write through a temporary file and rename, so a crash never leaves half a file.
 
     A symlink is followed: the file it points to is replaced, the link stays.
+    Non-regular targets (directories, FIFOs, sockets, device nodes) are refused.
     """
     target = Path(os.path.realpath(path)) if path.is_symlink() else path
-    mode = target.stat().st_mode & 0o7777 if target.exists() else 0o666 & ~_UMASK
+    st = _ensure_regular_if_exists(target)
+    mode = st.st_mode & 0o7777 if st is not None else 0o666 & ~_UMASK
     fd, temp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -144,6 +189,38 @@ def atomic_write(path: Path, data: bytes) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temp)
         raise
+
+
+def _ensure_regular_if_exists(path: Path) -> os.stat_result | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        raise ToolError("path is a directory, not a file")
+    if not stat.S_ISREG(st.st_mode):
+        raise ToolError("path is not a regular file")
+    return st
+
+
+def _append_regular(path: Path, data: bytes) -> int:
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        fstat = os.fstat(fd)
+        if not stat.S_ISREG(fstat.st_mode):
+            raise ToolError("path is not a regular file")
+        prefix = b""
+        if fstat.st_size > 0 and os.pread(fd, 1, fstat.st_size - 1) != b"\n":
+            prefix = b"\n"
+        payload = prefix + data
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, view[written:])
+        return os.fstat(fd).st_size
+    finally:
+        os.close(fd)
 
 
 def _decode_strict(data: bytes, path: Path) -> str:

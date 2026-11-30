@@ -95,6 +95,118 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
                 provider.approve(txn, "wrong")
         self.assertNotIn(txn, provider.pending)
 
+    async def test_client_registration_flood_does_not_evict_active_client(self) -> None:
+        from gemini_hands.oauth_provider import MAX_CLIENTS
+
+        provider, client = _provider()
+        txn = await _txn(provider, client)
+        target = provider.approve(txn, "owner-password-ok")
+        code = parse_qs(urlparse(target).query)["code"][0]
+        loaded = await provider.load_authorization_code(client, code)
+        assert loaded is not None
+        await provider.exchange_authorization_code(client, loaded)
+
+        for i in range(MAX_CLIENTS + 20):
+            await provider.register_client(
+                OAuthClientInformationFull(
+                    client_id=f"spam-{i}",
+                    redirect_uris=[AnyUrl("https://gemini.google.com/callback")],
+                )
+            )
+        self.assertIn("gemini", provider.clients)
+        self.assertLessEqual(len(provider.clients), MAX_CLIENTS)
+
+    async def test_client_registration_rejects_when_all_slots_are_active(self) -> None:
+        from gemini_hands.oauth_provider import MAX_CLIENTS
+
+        provider, _ = _provider()
+        for i in range(MAX_CLIENTS):
+            c = OAuthClientInformationFull(
+                client_id=f"active-{i}",
+                redirect_uris=[AnyUrl("https://gemini.google.com/callback")],
+            )
+            await provider.register_client(c)
+            provider._issue(f"active-{i}", ["gemini-hands"], "https://space.example/mcp")
+
+        with self.assertRaises(RegistrationError):
+            await provider.register_client(
+                OAuthClientInformationFull(
+                    client_id="overflow",
+                    redirect_uris=[AnyUrl("https://gemini.google.com/callback")],
+                )
+            )
+        self.assertNotIn("overflow", provider.clients)
+        self.assertIn("active-0", provider.clients)
+
+    async def test_state_persists_across_provider_restarts(self) -> None:
+        import stat
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "oauth.json"
+            first = OwnerOAuthProvider(
+                "owner-password-ok",
+                {"https://space.example/mcp"},
+                "https://space.example",
+                state_path=state_file,
+            )
+            client = OAuthClientInformationFull(
+                client_id="gemini-persist",
+                redirect_uris=[AnyUrl("https://gemini.google.com/callback")],
+            )
+            txn = await _txn(first, client)
+            target = first.approve(txn, "owner-password-ok")
+            code = parse_qs(urlparse(target).query)["code"][0]
+            loaded = await first.load_authorization_code(client, code)
+            assert loaded is not None
+            issued = await first.exchange_authorization_code(client, loaded)
+            self.assertEqual(stat.S_IMODE(state_file.stat().st_mode), 0o600)
+
+            restarted = OwnerOAuthProvider(
+                "owner-password-ok",
+                {"https://space.example/mcp"},
+                "https://space.example",
+                state_path=state_file,
+            )
+            self.assertIsNotNone(await restarted.get_client("gemini-persist"))
+            self.assertIsNotNone(await restarted.load_access_token(issued.access_token))
+            assert issued.refresh_token is not None
+            self.assertIsNotNone(await restarted.load_refresh_token(client, issued.refresh_token))
+
+    async def test_pending_flood_rejects_new_requests_instead_of_evicting_owner_txn(self) -> None:
+        from gemini_hands.oauth_provider import MAX_PENDING
+
+        provider, client = _provider()
+        owner_txn = await _txn(provider, client)
+        for _ in range(MAX_PENDING - 1):
+            await provider.authorize(
+                client,
+                AuthorizationParams(
+                    state=None,
+                    scopes=["gemini-hands"],
+                    code_challenge="challenge",
+                    redirect_uri=AnyUrl("https://gemini.google.com/callback"),
+                    redirect_uri_provided_explicitly=True,
+                    resource="https://space.example/mcp",
+                ),
+            )
+        with self.assertRaises(AuthorizeError):
+            await provider.authorize(
+                client,
+                AuthorizationParams(
+                    state=None,
+                    scopes=["gemini-hands"],
+                    code_challenge="challenge",
+                    redirect_uri=AnyUrl("https://gemini.google.com/callback"),
+                    redirect_uri_provided_explicitly=True,
+                    resource="https://space.example/mcp",
+                ),
+            )
+        self.assertIn(owner_txn, provider.pending)
+        target = provider.approve(owner_txn, "owner-password-ok")
+        self.assertIn("code=", target)
+
 
 def _provider() -> tuple[OwnerOAuthProvider, OAuthClientInformationFull]:
     provider = OwnerOAuthProvider(

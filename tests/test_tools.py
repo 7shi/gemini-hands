@@ -20,7 +20,7 @@ class FileToolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.runtime = Runtime(hold_ms=2000)
+        self.runtime = Runtime(hold_ms=2000, workspace=self.root)
         self.session = self.runtime.session("alpha")
 
     def tearDown(self) -> None:
@@ -202,12 +202,12 @@ class FileToolTests(unittest.TestCase):
         self.assertNotIn("code 0", status)
         self.assertGreaterEqual(killed, 1)
 
-    def test_execute_isolates_sessions_hides_internals_and_catches_system_exit(self) -> None:
+    def test_execute_isolates_sessions_hides_internals_and_blocks_escapes(self) -> None:
         other = self.runtime.session("beta")
 
-        async def scenario() -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+        async def scenario() -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
             res = json.loads(await dispatch(self.runtime, self.session, "execute", {
-                "code": "return {'has_runtime': hasattr(tools, '_runtime'), 'has_exec': hasattr(tools, '_execution')}",
+                "code": "return json.loads(json.dumps({'ok': True}))",
                 "yield_time_ms": 2000,
             }))
             exec_id = res["execution_id"]
@@ -216,16 +216,155 @@ class FileToolTests(unittest.TestCase):
             with self.assertRaises(ToolError):
                 await dispatch(self.runtime, other, "cancel_execution", {"execution_id": exec_id})
             after_cancel = json.loads(await dispatch(self.runtime, self.session, "cancel_execution", {"execution_id": exec_id}))
-            exited = json.loads(await dispatch(self.runtime, self.session, "execute", {
-                "code": "raise SystemExit(2)",
+
+            blocked_snippets = [
+                "import os\nreturn os.name",
+                "return __import__('os').name",
+                "return open('/etc/hosts').read()",
+                "return tools.read_file.__closure__",
+                "return tools._runtime",
+                "return (1).__class__",
+                "raise SystemExit(2)",
+            ]
+            blocked_results = []
+            for snippet in blocked_snippets:
+                blocked_results.append(
+                    json.loads(await dispatch(self.runtime, self.session, "execute", {"code": snippet, "yield_time_ms": 2000}))
+                )
+            return res, after_cancel, blocked_results
+
+        res, after_cancel, blocked_results = asyncio.run(scenario())
+        self.assertEqual(res["result"], {"ok": True})
+        self.assertEqual(after_cancel["status"], "completed")
+        for item in blocked_results:
+            self.assertEqual(item["status"], "failed", item)
+
+    def test_execute_blocks_confirm_true_and_string_booleans(self) -> None:
+        path = self.root / "flag.txt"
+        path.write_text("original", encoding="utf-8")
+
+        async def scenario() -> tuple[dict[str, object], dict[str, object]]:
+            confirm_attempt = json.loads(await dispatch(self.runtime, self.session, "execute", {
+                "code": (
+                    "return await tools.run_command({"
+                    "'CommandLine': 'rm -rf /', 'toolSummary': 'bad', "
+                    "'WaitMsBeforeAsync': 1000, 'Confirm': True})"
+                ),
                 "yield_time_ms": 2000,
             }))
-            return res, after_cancel, exited
+            string_bool = json.loads(await dispatch(self.runtime, self.session, "execute", {
+                "code": (
+                    f"return await tools.write_file({{'Path': {str(path)!r}, "
+                    "'Content': 'clobbered', 'Overwrite': 'false'})"
+                ),
+                "yield_time_ms": 2000,
+            }))
+            return confirm_attempt, string_bool
 
-        res, after_cancel, exited = asyncio.run(scenario())
-        self.assertEqual(res["result"], {"has_runtime": False, "has_exec": False})
-        self.assertEqual(after_cancel["status"], "completed")
-        self.assertEqual(exited["status"], "failed")
+        confirm_attempt, string_bool = asyncio.run(scenario())
+        self.assertTrue(confirm_attempt["result"]["isError"])
+        self.assertIn("Confirm=true", confirm_attempt["result"]["text"])
+        self.assertTrue(string_bool["result"]["isError"])
+        self.assertIn("boolean", string_bool["result"]["text"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "original")
+
+        with self.assertRaises(ToolError):
+            asyncio.run(dispatch(self.runtime, self.session, "run_command", {
+                "CommandLine": "rm -rf /",
+                "toolSummary": "bad bool",
+                "WaitMsBeforeAsync": 1000,
+                "Confirm": "false",
+            }))
+
+    def test_write_and_edit_refuse_fifo_without_blocking_or_replacing(self) -> None:
+        import os
+        import stat
+
+        from gemini_hands.files import atomic_write
+
+        fifo = self.root / "pipe"
+        os.mkfifo(fifo)
+        with self.assertRaises(ToolError):
+            write_file(fifo, "data", overwrite=True, append=False)
+        with self.assertRaises(ToolError):
+            write_file(fifo, "data", overwrite=False, append=True)
+        with self.assertRaises(ToolError):
+            atomic_write(fifo, b"data")
+        with self.assertRaises(ToolError):
+            edit_file(fifo, "a", "b")
+        self.assertTrue(stat.S_ISFIFO(fifo.stat().st_mode))
+
+    def test_read_file_includes_line_numbers_and_edit_file_requires_unique_match(self) -> None:
+        path = self.root / "multi.txt"
+        path.write_text("dup\nmid\ndup\n", encoding="utf-8")
+        out = read_file(path, 2, 3, None)
+        self.assertIn("2: mid", out)
+        self.assertIn("3: dup", out)
+
+        with self.assertRaises(ToolError) as caught:
+            edit_file(path, "dup", "one")
+        self.assertIn("ReplaceAll", str(caught.exception))
+        self.assertEqual(path.read_text(encoding="utf-8"), "dup\nmid\ndup\n")
+
+        edit_file(path, "dup", "one", replace_all=True)
+        self.assertEqual(path.read_text(encoding="utf-8"), "one\nmid\none\n")
+
+    def test_workspace_allowlist_blocks_outside_symlinks_and_sensitive_dirs(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside = Path(outside_tmp) / "secret.txt"
+            outside.write_text("top-secret", encoding="utf-8")
+            with self.assertRaises(ToolError):
+                asyncio.run(dispatch(self.runtime, self.session, "read_file", {"Path": str(outside)}))
+            with self.assertRaises(ToolError):
+                asyncio.run(dispatch(self.runtime, self.session, "write_file", {
+                    "Path": str(outside), "Content": "x", "Overwrite": True,
+                }))
+            with self.assertRaises(ToolError):
+                asyncio.run(dispatch(self.runtime, self.session, "list_dir", {"Path": outside_tmp}))
+            with self.assertRaises(ToolError):
+                asyncio.run(dispatch(self.runtime, self.session, "grep_search", {"Path": outside_tmp, "Query": "secret"}))
+
+            escape_link = self.root / "escape.txt"
+            escape_link.symlink_to(outside)
+            with self.assertRaises(ToolError):
+                asyncio.run(dispatch(self.runtime, self.session, "read_file", {"Path": str(escape_link)}))
+            # grep_search inside workspace skips symlinks escaping workspace
+            found = asyncio.run(dispatch(self.runtime, self.session, "grep_search", {
+                "Path": str(self.root), "Query": "top-secret",
+            }))
+            self.assertEqual(found, "No matches")
+
+            # Sensitive config dir inside workspace is also denied
+            gh_dir = self.root / ".gemini-hands"
+            gh_dir.mkdir()
+            auth_file = gh_dir / "auth.json"
+            auth_file.write_text('{"ownerToken": "secret-token-value"}', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"GEMINI_HANDS_HOME": str(gh_dir)}):
+                with self.assertRaises(ToolError):
+                    asyncio.run(dispatch(self.runtime, self.session, "read_file", {"Path": str(auth_file)}))
+                grepped = asyncio.run(dispatch(self.runtime, self.session, "grep_search", {
+                    "Path": str(self.root), "Query": "secret-token-value",
+                }))
+                self.assertEqual(grepped, "No matches")
+
+    def test_execute_infinite_loop_does_not_freeze_server_and_can_be_cancelled(self) -> None:
+        async def scenario() -> tuple[dict[str, object], dict[str, object]]:
+            started = json.loads(await dispatch(self.runtime, self.session, "execute", {
+                "code": "while True:\n    pass\n",
+                "yield_time_ms": 200,
+            }))
+            self.assertEqual(started["status"], "running")
+            self.assertTrue(started["running"])
+            cancelled = json.loads(await dispatch(self.runtime, self.session, "cancel_execution", {
+                "execution_id": started["execution_id"],
+            }))
+            return started, cancelled
+
+        started, cancelled = asyncio.run(scenario())
+        self.assertEqual(started["status"], "running")
+        self.assertEqual(cancelled["status"], "cancelled")
 
 
 if __name__ == "__main__":

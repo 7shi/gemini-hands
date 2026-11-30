@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -11,10 +12,14 @@ MAX_HITS = 100
 MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
 
 
-def list_dir(path: Path) -> str:
+def list_dir(path: Path, is_allowed: Callable[[Path], bool] | None = None) -> str:
     if not path.is_dir():
         raise ToolError("path is not a directory")
-    names = sorted(path.iterdir(), key=lambda item: item.name)
+    names = [
+        item
+        for item in sorted(path.iterdir(), key=lambda item: item.name)
+        if is_allowed is None or is_allowed(item)
+    ]
     lines = []
     for item in names[:MAX_LIST]:
         suffix = "/" if item.is_dir() else ""
@@ -25,7 +30,13 @@ def list_dir(path: Path) -> str:
     return f"{len(names)} entries in {path}\n" + "\n".join(lines) + extra
 
 
-def grep_search(path: Path, query: str, case_insensitive: bool, is_regex: bool) -> str:
+def grep_search(
+    path: Path,
+    query: str,
+    case_insensitive: bool,
+    is_regex: bool,
+    is_allowed: Callable[[Path], bool] | None = None,
+) -> str:
     if not query:
         raise ToolError("Query must not be empty")
     import re
@@ -36,7 +47,7 @@ def grep_search(path: Path, query: str, case_insensitive: bool, is_regex: bool) 
     except re.error as error:
         raise ToolError(f"invalid regular expression: {error}") from error
     hits: list[str] = []
-    for file_path in _files(path):
+    for file_path in _files(path, is_allowed=is_allowed):
         try:
             if file_path.stat().st_size > MAX_GREP_FILE_BYTES:
                 continue
@@ -58,13 +69,17 @@ def grep_search(path: Path, query: str, case_insensitive: bool, is_regex: bool) 
     return f"{len(hits)} matches\n" + "\n".join(hits)
 
 
-def find_by_name(path: Path, pattern: str) -> str:
+def find_by_name(
+    path: Path,
+    pattern: str,
+    is_allowed: Callable[[Path], bool] | None = None,
+) -> str:
     if not pattern:
         raise ToolError("Pattern must not be empty")
     from fnmatch import fnmatch
 
     found: list[str] = []
-    for file_path in _files(path, include_dirs=True):
+    for file_path in _files(path, include_dirs=True, is_allowed=is_allowed):
         if fnmatch(file_path.name, pattern):
             found.append(str(file_path))
             if len(found) >= MAX_HITS:
@@ -75,17 +90,28 @@ def find_by_name(path: Path, pattern: str) -> str:
     return f"{len(found)} matches{note}\n" + "\n".join(found)
 
 
-def _files(path: Path, include_dirs: bool = False):
+def _files(
+    path: Path,
+    include_dirs: bool = False,
+    is_allowed: Callable[[Path], bool] | None = None,
+):
     if path.is_file():
-        yield path
+        if is_allowed is None or is_allowed(path):
+            yield path
         return
     if not path.is_dir():
         raise ToolError("path does not exist")
     for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
         current = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in SKIP_DIRS and (is_allowed is None or is_allowed(current / name))
+        ]
         if include_dirs:
             for name in dirnames:
                 yield current / name
         for name in filenames:
-            yield current / name
+            candidate = current / name
+            if is_allowed is None or is_allowed(candidate):
+                yield candidate

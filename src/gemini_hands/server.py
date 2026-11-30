@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse
 
 from gemini_hands.auth import load_owner_token
 from gemini_hands.branding import TITLE, mount_icons, server_icons
-from gemini_hands.config import Config, Endpoint, resolve_endpoint
+from gemini_hands.config import Config, Endpoint, config_dir, resolve_endpoint
 from gemini_hands.oauth_provider import OwnerOAuthProvider
 from gemini_hands.runtime import Runtime
 from gemini_hands.tools import INSTRUCTIONS, mount_tools
@@ -20,16 +20,23 @@ from gemini_hands.web import WebGate, mount_approval, mount_web
 
 
 def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = None) -> tuple[MCPServer, Runtime]:
-    runtime = runtime or Runtime(config.hold_ms, config.workspace)
+    base = endpoint.public_base_url or endpoint.local_base_url
+    remote = endpoint.connect != "local"
+    runtime = runtime or Runtime(
+        config.hold_ms,
+        config.workspace,
+        require_web_approval=remote,
+        approval_url=f"{base}/web" if remote else None,
+    )
     owner = load_owner_token()
     provider = None
     auth = None
-    if endpoint.connect != "local":
-        base = endpoint.public_base_url or endpoint.local_base_url
+    if remote:
         provider = OwnerOAuthProvider(
             owner_token=owner,
             resource_urls=set(endpoint.mcp_urls),
             approval_base_url=base,
+            state_path=config_dir() / "oauth.json",
         )
         auth = AuthSettings(
             issuer_url=AnyHttpUrl(base),
