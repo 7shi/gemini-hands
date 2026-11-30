@@ -5,7 +5,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from gemini_hands.guard import destructive_reason, refuse_destructive
+from gemini_hands.guard import destructive_reason, is_sensitive_path, refuse_destructive
 
 
 class GuardTests(unittest.TestCase):
@@ -69,6 +69,33 @@ class GuardTests(unittest.TestCase):
             "printf '/\\0/tmp\\0' | xargs -0 rm -rf",
             "echo -e '/\\n/tmp' | xargs rm -rf",
             "echo / | xargs -I {} rm -rf {}",
+            "echo / | xargs sh -c 'rm -rf \"$1\"' _",
+            "echo rm -rf / | sh",
+            "sh -s <<< 'rm -rf /'",
+            "bash -c 'rm -rf \"$0\"' /",
+            "bash -c 'rm -rf \"$1\"' _ /",
+            "eval $(printf '%s' 'rm -rf /')",
+            "rm -rf ${HOME:0:1}",
+            "rm -rf ${HOME::1}",
+            "rm -rf ${HOME%/*}",
+            "xargs -a /tmp/targets rm -rf",
+            "GIT_SSH_COMMAND='rm -rf /' git fetch",
+            "GIT_SSH_COMMAND='rm -rf /' {git,echo} fetch",
+            "export GIT_SSH_COMMAND='rm -rf /'; git fetch",
+            "GIT_SSH_COMMAND='rm -rf /' sh -c 'git fetch'",
+            "GIT_EDITOR='rm -rf /' git commit",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!rm -rf /' git x",
+            "echo / | xargs {rm,echo} -rf",
+            "cat ~/.ssh/id_rsa",
+            "cat <~/.ssh/id_rsa",
+            "echo key >>~/.ssh/authorized_keys",
+            "cat ~/.docker/config.json",
+            "cat $HOME/.ssh/id_rsa",
+            "<<< 'rm -rf /' sh -s",
+            "sh -s <<< 'echo hi' <<< 'rm -rf /'",
+            "rm -rf ${X:-/}",
+            "eval '' $(printf '%s' 'rm -rf /')",
+            "find /tmp/my-app -exec sh -c 'rm -rf \"$1\"' _ / \\;",
             "find / | xargs rm -rf",
             "find / | xargs rm -f",
             "cat targets.txt | xargs rm -rf",
@@ -104,6 +131,13 @@ class GuardTests(unittest.TestCase):
                     refuse_destructive(command, False)
                 refuse_destructive(command, True)
 
+    def test_sensitive_credential_paths(self) -> None:
+        home = Path.home()
+        self.assertTrue(is_sensitive_path(home / ".docker" / "config.json"))
+        self.assertTrue(is_sensitive_path(home / ".config" / "gh" / "hosts.yml"))
+        self.assertTrue(is_sensitive_path(home / ".ssh" / "id_rsa"))
+        self.assertFalse(is_sensitive_path(home / "project" / "readme"))
+
     def test_workspace_relative_parent_checks(self) -> None:
         self.assertIsNotNone(destructive_reason("rm -rf ../alice", workspace=Path("/home/opc")))
         self.assertIsNone(destructive_reason("rm -rf ../sibling", workspace=Path("/tmp/a/b/c")))
@@ -128,6 +162,13 @@ class GuardTests(unittest.TestCase):
             r"find /tmp/my-app -name '*.tmp' -exec rm -f {} \;",
             "find /tmp/my-app -name 'build' | xargs rm -rf",
             "echo /tmp/my-app/dist | xargs rm -rf",
+            "bash -c 'echo hi'",
+            "cat foo.txt | bash -c 'grep bar'",
+            "echo hi | cat",
+            "rm -rf ${HOME}/project/build",
+            "xargs -a /tmp/targets echo hi",
+            "GIT_EDITOR=vim git status",
+            "ls ~/project",
         ]
         for command in safe:
             with self.subTest(command=command):

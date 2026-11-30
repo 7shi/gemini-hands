@@ -14,6 +14,8 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from gemini_hands.config import config_dir
+
 # Wrappers that execute the following word as the real command.
 _WRAPPERS = {
     "sudo",
@@ -60,6 +62,36 @@ _ALL_SEPARATORS = _PIPE_SEPARATORS | _CHAIN_SEPARATORS
 _POWER = {"shutdown", "reboot", "halt", "poweroff"}
 _DISKUTIL_ERASE = {"erasedisk", "erasevolume", "zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat"}
 _HOME_WORDS = {"~", "$HOME", "${HOME}"}
+_KNOWN_PARAMS = {"HOME", "PWD", "OLDPWD"}
+_PARAM_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_REDIR_PREFIX_RE = re.compile(r"^(?:\d*(?:<<<|<<|>>|<>|<|>)|&>>|&>)")
+_REDIR_TOKEN_RE = re.compile(r"^(?:\d*(?:<<<|<<|>>|<>|<|>)|&>>|&>)$")
+_SENSITIVE_HOME_REL = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".gemini",
+    ".azure",
+    ".password-store",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/configstore",
+    ".config/op",
+    ".local/share/keyrings",
+    ".netrc",
+    ".git-credentials",
+    ".pypirc",
+    ".npmrc",
+)
+_GIT_EXEC_ENV = {
+    "GIT_SSH_COMMAND",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+}
 _FIND_EXEC_FLAGS = {"-exec", "-execdir", "-ok", "-okdir"}
 _FIND_DANGEROUS_CMDS = {"rm", "unlink", "shred", "chmod", "chown", "chgrp"}
 _GIT_CMD_CONFIG_KEYS = {
@@ -392,36 +424,113 @@ def _check(
     *,
     upstream: list[list[str]] | None = None,
 ) -> str | None:
-    words, extra_scripts, used_xargs, xargs_replace = _strip_wrappers(words)
+    words, extra_scripts, used_xargs, xargs_replace, assignments, xargs_from_file = _strip_wrappers(words)
     for script in extra_scripts:
         reason = destructive_reason(script, depth + 1, workspace=workspace)
         if reason:
             return reason
+    env_reason = _git_env_reason(assignments, depth, workspace)
+    if env_reason:
+        return env_reason
+    leading_redirs, words = _extract_leading_redirs(words)
+    if leading_redirs:
+        sensitive = _sensitive_words_reason(leading_redirs, workspace)
+        if sensitive:
+            return sensitive
     if not words:
-        return None
+        return _here_string_reason(leading_redirs, depth, workspace)
 
-    # Expand command-name brace lists (e.g. ``{rm,echo} -rf /``).
+    # Expand command-name brace lists while preserving stripped wrappers/env state.
     cmd_variants = _expand_braces(words[0])
     if len(cmd_variants) > 1:
         for variant in cmd_variants:
-            reason = _check([variant, *words[1:]], depth + 1, workspace, upstream=upstream)
+            reason = _check_command(
+                variant,
+                [*words[1:], *leading_redirs],
+                depth + 1,
+                workspace,
+                upstream=upstream,
+                used_xargs=used_xargs,
+                xargs_replace=xargs_replace,
+                xargs_from_file=xargs_from_file,
+            )
             if reason:
                 return reason
         return None
 
-    name = os.path.basename(cmd_variants[0])
-    args = words[1:]
+    return _check_command(
+        cmd_variants[0],
+        [*words[1:], *leading_redirs],
+        depth,
+        workspace,
+        upstream=upstream,
+        used_xargs=used_xargs,
+        xargs_replace=xargs_replace,
+        xargs_from_file=xargs_from_file,
+    )
 
+
+def _check_command(
+    raw_name: str,
+    args: list[str],
+    depth: int,
+    workspace: Path | None,
+    *,
+    upstream: list[list[str]] | None = None,
+    used_xargs: bool = False,
+    xargs_replace: str | None = None,
+    xargs_from_file: bool = False,
+) -> str | None:
+    if depth > _MAX_DEPTH:
+        return "command nesting too deep to inspect safely"
+    name = os.path.basename(raw_name)
+    if name in {"export", "declare", "typeset", "local"}:
+        exported: dict[str, str] = {}
+        for arg in args:
+            if "=" in arg and not arg.startswith("-") and arg.split("=", 1)[0].isidentifier():
+                key, _, value = arg.partition("=")
+                exported[key] = value
+        reason = _git_env_reason(exported, depth, workspace)
+        if reason:
+            return reason
+    if xargs_from_file and _xargs_file_is_risky(name, args):
+        return "xargs reads targets from a file"
     if used_xargs and upstream:
         reason = _check_xargs_pipeline(name, args, xargs_replace, upstream, depth, workspace)
         if reason:
             return reason
-
     if name in _SHELLS or name == "eval":
-        inner = _inline_script(name, args)
-        if inner is not None:
-            return destructive_reason(inner, depth + 1, workspace=workspace)
-        return None
+        return _shell_reason(name, args, depth, workspace, upstream=upstream, used_xargs=used_xargs)
+
+    reason = _command_reason(name, args, depth, workspace)
+    if reason:
+        return reason
+    return _sensitive_words_reason([name, *args], workspace)
+
+
+def _extract_leading_redirs(words: list[str]) -> tuple[list[str], list[str]]:
+    """Separate redirections written before the command name (e.g. ``<<< 'cmd' sh -s``)."""
+    redirs: list[str] = []
+    index = 0
+    while index < len(words):
+        token = words[index]
+        if _REDIR_TOKEN_RE.match(token):
+            redirs.append(token)
+            if index + 1 < len(words):
+                redirs.append(words[index + 1])
+                index += 2
+            else:
+                index += 1
+            continue
+        if _REDIR_PREFIX_RE.match(token):
+            redirs.append(token)
+            index += 1
+            continue
+        break
+    return redirs, words[index:]
+
+
+def _command_reason(name: str, args: list[str], depth: int, workspace: Path | None) -> str | None:
     if name.startswith("mkfs") or name in {"wipefs", "fdisk", "sfdisk", "parted"}:
         return f"{name} rewrites disks"
     if name in _POWER:
@@ -462,7 +571,7 @@ def _check_xargs_pipeline(
     opaque_upstream = False
 
     for stage in upstream:
-        stripped, _extra, _ux, _xr = _strip_wrappers(stage)
+        stripped, _extra, _ux, _xr, _assignments, _from_file = _strip_wrappers(stage)
         if not stripped:
             opaque_upstream = True
             continue
@@ -513,7 +622,7 @@ def _find_reason(args: list[str], depth: int, workspace: Path | None) -> str | N
         return "find -delete on a top-level or home path"
 
     for subcmd in _find_exec_commands(args):
-        stripped, _extra, _ux, _xr = _strip_wrappers(subcmd)
+        stripped, _extra, _ux, _xr, _assignments, _from_file = _strip_wrappers(subcmd)
         if stripped:
             exec_name = os.path.basename(stripped[0])
             if dangerous_root and exec_name in _FIND_DANGEROUS_CMDS:
@@ -551,14 +660,20 @@ def _find_exec_commands(args: list[str]) -> list[list[str]]:
     return commands
 
 
-def _strip_wrappers(words: list[str]) -> tuple[list[str], list[str], bool, str | None]:
+def _strip_wrappers(
+    words: list[str],
+) -> tuple[list[str], list[str], bool, str | None, dict[str, str], bool]:
     index = 0
     extra_scripts: list[str] = []
     used_xargs = False
     xargs_replace: str | None = None
+    assignments: dict[str, str] = {}
+    xargs_from_file = False
     while index < len(words):
         word = words[index]
         if "=" in word and not word.startswith("-") and word.split("=", 1)[0].isidentifier():
+            key, _, value = word.partition("=")
+            assignments[key] = value
             index += 1  # FOO=bar command
             continue
         wrapper = os.path.basename(word)
@@ -572,6 +687,13 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], list[str], bool, str |
                 index += 1
                 if flag == "--":
                     break
+                if wrapper == "xargs" and flag == "--arg-file" and index < len(words):
+                    xargs_from_file = True
+                    index += 1
+                    continue
+                if wrapper == "xargs" and flag.startswith("--arg-file="):
+                    xargs_from_file = True
+                    continue
                 if wrapper == "xargs" and flag.startswith("-I") and len(flag) > 2:
                     xargs_replace = flag[2:]
                     continue
@@ -589,6 +711,8 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], list[str], bool, str |
                         extra_scripts.append(words[index])
                     if wrapper == "xargs" and flag == "-I":
                         xargs_replace = words[index]
+                    if wrapper == "xargs" and flag == "-a":
+                        xargs_from_file = True
                     index += 1
             positionals = _WRAPPER_POSITIONALS.get(wrapper, 0)
             for _ in range(positionals):
@@ -596,15 +720,332 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], list[str], bool, str |
                     index += 1
             continue
         break
-    return words[index:], extra_scripts, used_xargs, xargs_replace
+    return words[index:], extra_scripts, used_xargs, xargs_replace, assignments, xargs_from_file
 
 
 def _inline_script(name: str, args: list[str]) -> str | None:
+    script, _positionals = _split_shell_invocation(name, args)
+    return script
+
+
+def _split_shell_invocation(name: str, args: list[str]) -> tuple[str | None, list[str]]:
+    """Return the inline script and the positional parameters after it."""
     if name == "eval":
-        return " ".join(args) if args else None
+        if not args:
+            return None, []
+        return " ".join(args), []
     for index, arg in enumerate(args):
         if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:] and index + 1 < len(args):
-            return args[index + 1]
+            return args[index + 1], args[index + 2 :]
+    return None, []
+
+
+def _shell_reason(
+    name: str,
+    args: list[str],
+    depth: int,
+    workspace: Path | None,
+    *,
+    upstream: list[list[str]] | None,
+    used_xargs: bool = False,
+) -> str | None:
+    here = _here_string_reason(args, depth, workspace)
+    if here:
+        return here
+    script, positionals = _split_shell_invocation(name, args)
+    if upstream and (script is None or used_xargs):
+        return "shell reads its script or arguments from a pipe"
+    if script is None:
+        return _sensitive_words_reason(args, workspace)
+    # shlex splits ``$(`` into ``$`` and ``(``, so ``eval ... $(...)`` leaves a trailing ``$`` token.
+    if (
+        script == "$"
+        or (name == "eval" and any(arg == "$" or arg.endswith("$") for arg in args))
+        or _script_hides_substitution(script)
+    ):
+        return "shell script is built by command substitution"
+    reason = destructive_reason(script, depth + 1, workspace=workspace)
+    if reason:
+        return reason
+    if _script_uses_positionals(script):
+        for arg in positionals:
+            if _is_dangerous_path(arg, workspace) or _sensitive_words_reason([arg], workspace):
+                return "shell positional parameter is a top-level, home, or sensitive path"
+    return _sensitive_words_reason([script, *positionals], workspace)
+
+
+def _here_string_reason(args: list[str], depth: int, workspace: Path | None) -> str | None:
+    for index, arg in enumerate(args):
+        body: str | None = None
+        if arg == "<<<":
+            body = args[index + 1] if index + 1 < len(args) else None
+        elif arg.startswith("<<<"):
+            body = arg[3:]
+        if arg == "<<<" or arg.startswith("<<<"):
+            if body is None or body == "":
+                return "shell here-string could not be inspected safely"
+            reason = destructive_reason(body, depth + 1, workspace=workspace)
+            if reason:
+                return reason
+    return None
+
+
+def _script_uses_positionals(script: str) -> bool:
+    return re.search(r"\$\{?[0-9*@]", script) is not None
+
+
+def _script_hides_substitution(script: str) -> bool:
+    """True when the script still contains a command substitution after arithmetic is removed."""
+    return "$(" in _strip_arithmetic(script) or "`" in script
+
+
+def _strip_arithmetic(script: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(script):
+        if script.startswith("$((", index):
+            end = _matching_paren(script, index + 2)
+            if end is None:
+                out.append(script[index])
+                index += 1
+                continue
+            out.append("0")
+            index = end
+            continue
+        out.append(script[index])
+        index += 1
+    return "".join(out)
+
+
+def _matching_paren(text: str, open_index: int) -> int | None:
+    """Return the index after the close paren that matches ``text[open_index]``."""
+    depth = 0
+    index = open_index
+    while index < len(text):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _xargs_file_is_risky(name: str, args: list[str]) -> bool:
+    if name in _SHELLS or name == "eval" or name in _FIND_DANGEROUS_CMDS:
+        return True
+    return False
+
+
+def _git_env_reason(assignments: dict[str, str], depth: int, workspace: Path | None) -> str | None:
+    for name in _GIT_EXEC_ENV:
+        if name not in assignments:
+            continue
+        reason = destructive_reason(assignments[name], depth + 1, workspace=workspace)
+        if reason:
+            return reason
+    raw_count = assignments.get("GIT_CONFIG_COUNT", "")
+    if not raw_count.isdigit():
+        return None
+    count = int(raw_count)
+    if count > 64:
+        return "git config environment is too large to inspect safely"
+    for number in range(count):
+        key = assignments.get(f"GIT_CONFIG_KEY_{number}", "")
+        value = assignments.get(f"GIT_CONFIG_VALUE_{number}", "")
+        reason = _git_config_reason(f"{key}={value}", depth, workspace)
+        if reason:
+            return reason
+    return None
+
+
+class _Unexpanded(Exception):
+    pass
+
+
+def _expand_known_params(text: str, workspace: Path | None) -> str | None:
+    """Expand ``HOME`` and ``PWD`` operations. ``None`` means the result is not static."""
+    if "$" not in text:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(3)
+        operation = match.group(2) if match.group(1) else ""
+        if name not in _KNOWN_PARAMS:
+            return match.group(0)
+        if name == "OLDPWD":
+            raise _Unexpanded()
+        value = str(Path.home() if name == "HOME" else (workspace if workspace is not None else Path.home()))
+        try:
+            return _apply_param_op(value, operation)
+        except ValueError as error:
+            raise _Unexpanded() from error
+
+    try:
+        return _PARAM_RE.sub(replace, text)
+    except _Unexpanded:
+        return None
+
+
+def _apply_param_op(value: str, operation: str) -> str:
+    if operation == "":
+        return value
+    if operation.startswith(":-"):
+        return value
+    if operation.startswith("-"):
+        return value
+    if operation.startswith(":"):
+        return _substring(value, operation)
+    if operation.startswith("##"):
+        return _remove_affix(value, operation[2:], prefix=True, longest=True)
+    if operation.startswith("#"):
+        return _remove_affix(value, operation[1:], prefix=True, longest=False)
+    if operation.startswith("%%"):
+        return _remove_affix(value, operation[2:], prefix=False, longest=True)
+    if operation.startswith("%"):
+        return _remove_affix(value, operation[1:], prefix=False, longest=False)
+    raise ValueError(f"unsupported parameter operation {operation!r}")
+
+
+def _substring(value: str, operation: str) -> str:
+    body = operation[1:]
+    if ":" in body:
+        offset_text, length_text = body.split(":", 1)
+    else:
+        offset_text, length_text = body, None
+    offset = _param_int(offset_text, default=0)
+    if offset < 0:
+        offset = max(0, len(value) + offset)
+    if length_text is None or length_text.strip() == "":
+        return value[offset:]
+    length = _param_int(length_text, default=None)
+    if length < 0:
+        raise ValueError("negative substring length")
+    return value[offset : offset + length]
+
+
+def _param_int(text: str, default: int | None) -> int:
+    stripped = text.strip()
+    if stripped == "":
+        if default is None:
+            raise ValueError("missing integer")
+        return default
+    if re.fullmatch(r"[+-]?[0-9]+", stripped) is None:
+        raise ValueError(f"not an integer: {stripped!r}")
+    return int(stripped)
+
+
+def _remove_affix(value: str, pattern: str, *, prefix: bool, longest: bool) -> str:
+    if pattern == "":
+        return value
+    regex = re.compile(_glob_to_regex(pattern))
+    if prefix:
+        ends = [end for end in range(len(value) + 1) if regex.fullmatch(value[:end])]
+        if not ends:
+            return value
+        end = max(ends) if longest else min(ends)
+        return value[end:]
+    starts = [start for start in range(len(value) + 1) if regex.fullmatch(value[start:])]
+    if not starts:
+        return value
+    start = min(starts) if longest else max(starts)
+    return value[:start]
+
+
+def _glob_to_regex(pattern: str) -> str:
+    parts: list[str] = []
+    for char in pattern:
+        if char == "*":
+            parts.append(".*")
+        elif char == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(char))
+    return "".join(parts)
+
+
+def is_sensitive_path(path: Path) -> bool:
+    """True when ``path`` is a credential file or directory this process must not touch."""
+    candidates = [Path(os.path.normpath(path))]
+    try:
+        candidates.append(path.resolve(strict=False))
+    except (OSError, RuntimeError):
+        pass
+    roots = _sensitive_roots()
+    for candidate in candidates:
+        for root in roots:
+            if candidate == root or _path_within(candidate, root):
+                return True
+    return False
+
+
+def _sensitive_roots() -> list[Path]:
+    home = Path.home()
+    raw_roots = [config_dir(), *(home / rel for rel in _SENSITIVE_HOME_REL)]
+    roots: list[Path] = []
+    for raw in raw_roots:
+        roots.append(Path(os.path.normpath(raw)))
+        try:
+            roots.append(raw.resolve(strict=False))
+        except (OSError, RuntimeError):
+            continue
+    return roots
+
+
+def _path_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
+def _sensitive_words_reason(words: list[str], workspace: Path | None) -> str | None:
+    for word in words:
+        try:
+            variants = _expand_braces(word)
+        except _ParseError:
+            return "command syntax could not be parsed safely (brace expansion)"
+        for variant in variants:
+            pieces = [variant]
+            stripped_redir = _REDIR_PREFIX_RE.sub("", variant)
+            if stripped_redir and stripped_redir != variant:
+                pieces.append(stripped_redir)
+            if "=" in variant:
+                pieces.append(variant.split("=", 1)[1])
+            for piece in pieces:
+                concrete = _as_concrete_path(piece, workspace)
+                if concrete is not None and is_sensitive_path(concrete):
+                    return "command touches a sensitive credential path"
+    return None
+
+
+def _as_concrete_path(text: str, workspace: Path | None) -> Path | None:
+    expanded = _expand_known_params(text.strip(), workspace)
+    if expanded is None or expanded == "" or expanded.startswith("-"):
+        return None
+    if expanded.startswith("~"):
+        head, sep, rest = expanded.partition("/")
+        if head == "~":
+            base = Path.home()
+        elif head == "~+":
+            base = workspace if workspace is not None else Path.home()
+        else:
+            user_home = Path(os.path.expanduser(head))
+            if str(user_home) == head:
+                return None
+            base = user_home
+        target = base / rest if sep else base
+        return Path(os.path.normpath(target))
+    if expanded.startswith("/"):
+        return Path(os.path.normpath(expanded))
+    if expanded.startswith("$"):
+        return None
+    if "/" in expanded or expanded.startswith("."):
+        base = workspace if workspace is not None else Path.home()
+        return Path(os.path.normpath(base / expanded))
     return None
 
 
@@ -691,6 +1132,14 @@ def _is_dangerous_path(raw: str, workspace: Path | None = None) -> bool:
     text = raw.strip()
     if not text:
         return False
+    expanded = _expand_known_params(text, workspace)
+    if expanded is None:
+        return True
+    text = expanded.strip()
+    if not text:
+        return False
+    if _PARAM_RE.search(text):
+        return True
     while text.endswith("/") and len(text) > 1:
         text = text[:-1]
     if text in {"/", "*", ".", "..", "/*"} or text in _HOME_WORDS:

@@ -11,8 +11,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from gemini_hands.config import config_dir
-from gemini_hands.guard import destructive_reason, refuse_destructive
+from gemini_hands.guard import destructive_reason, is_sensitive_path, refuse_destructive
 
 __all__ = ["Activity", "Approval", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
 
@@ -22,15 +21,6 @@ MAX_LOCKS = 512
 MAX_APPROVALS = 64
 APPROVAL_TTL_SECONDS = 5 * 60
 SESSION_IDLE_SECONDS = 2 * 60 * 60
-
-_SENSITIVE_HOME_REL = (
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".kube",
-    ".netrc",
-    ".git-credentials",
-)
 
 
 @dataclass
@@ -127,12 +117,9 @@ class Runtime:
     def ensure_allowed_path(self, path: Path) -> Path:
         """Ensure ``path`` resolves inside ``self.workspace`` and outside sensitive credential dirs."""
         resolved = _canonical(path)
-        for denied in _sensitive_paths():
-            if resolved == denied or _is_within(resolved, denied):
-                raise ToolError(f"Access to sensitive path {path} is denied")
-            raw_norm = Path(os.path.normpath(str(path)))
-            if raw_norm == denied or _is_within(raw_norm, denied):
-                raise ToolError(f"Access to sensitive path {path} is denied")
+        raw_norm = Path(os.path.normpath(str(path)))
+        if is_sensitive_path(resolved) or is_sensitive_path(raw_norm):
+            raise ToolError(f"Access to sensitive path {path} is denied")
         root = self.workspace_root()
         if resolved != root and not _is_within(resolved, root):
             raise ToolError(f"Path {path} is outside the configured workspace ({root})")
@@ -305,14 +292,6 @@ def _kill_process(proc: asyncio.subprocess.Process) -> None:
             pass
         except PermissionError:
             proc.kill()
-
-
-def _sensitive_paths() -> list[Path]:
-    home = Path.home()
-    paths = [_canonical(config_dir())]
-    for rel in _SENSITIVE_HOME_REL:
-        paths.append(_canonical(home / rel))
-    return paths
 
 
 def _canonical(path: Path) -> Path:

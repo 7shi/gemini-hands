@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -74,9 +75,11 @@ async def cancel_execution(runtime: Runtime, session: Session, execution_id: str
     execution = _find_execution(runtime, session, execution_id)
     if execution.status == "running":
         _kill_worker(execution.process)
+        execution.status = "cancelled"
         if execution.task and not execution.task.done():
             execution.task.cancel()
-        execution.status = "cancelled"
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(asyncio.shield(execution.task), timeout=1.0)
         execution.done.set()
     return _snapshot(execution)
 
