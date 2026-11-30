@@ -42,6 +42,7 @@ def config_from_form(
     hold_ms: int = 45_000,
     workspace: str = "~",
     language: str | None = None,
+    listen_host: str | None = None,
 ) -> Config:
     try:
         port = int(port_text.strip())
@@ -52,6 +53,7 @@ def config_from_form(
         raise ConfigError(t("missing_url.public", language=language))
     raw = {
         "connect": connect,
+        "listenHost": listen_host,
         "listenPort": port,
         "publicBaseUrl": None if connect == "local" or not url else url,
         "holdMs": hold_ms,

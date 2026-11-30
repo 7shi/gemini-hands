@@ -374,6 +374,15 @@ def activate_language(env: dict[str, str] | None = None) -> str:
     return set_language(peek_language(env))
 
 
+def apply_config_language(language: str | None, env: dict[str, str] | None = None) -> str:
+    """Apply ``language`` from config unless ``GEMINI_HANDS_LANG`` overrides it."""
+    source = os.environ if env is None else env
+    override = (source.get("GEMINI_HANDS_LANG") or "").strip().lower()
+    if override in LANGUAGES:
+        return set_language(override)
+    return set_language(language)
+
+
 def t(key: str, *, language: str | None = None, **kwargs: object) -> str:
     lang = language or current_language()
     table = EN if lang == "en" else ZH

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import math
 import struct
 import zlib
@@ -143,13 +144,29 @@ def render_icon_png(size: int = ICON_SIZE) -> bytes:
     return encode_png(size, size, pixels)
 
 
-ICON_PNG = render_icon_png()
-ICON_PNG_DATA_URI = "data:image/png;base64," + base64.b64encode(ICON_PNG).decode("ascii")
+@functools.cache
+def icon_png() -> bytes:
+    return render_icon_png()
+
+
+@functools.cache
+def icon_png_data_uri() -> str:
+    return "data:image/png;base64," + base64.b64encode(icon_png()).decode("ascii")
+
+
 ICON_SVG_DATA_URI = "data:image/svg+xml," + quote(ICON_SVG.strip(), safe="")
 
 
+def __getattr__(name: str) -> object:
+    if name == "ICON_PNG":
+        return icon_png()
+    if name == "ICON_PNG_DATA_URI":
+        return icon_png_data_uri()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def server_icons(public_base: str | None) -> list[Icon]:
-    png_src = f"{public_base.rstrip('/')}/icon.png" if public_base else ICON_PNG_DATA_URI
+    png_src = f"{public_base.rstrip('/')}/icon.png" if public_base else icon_png_data_uri()
     return [
         Icon(src=png_src, mime_type="image/png", sizes=["512x512"]),
         Icon(src=ICON_SVG_DATA_URI, mime_type="image/svg+xml", sizes=["any"]),
@@ -158,7 +175,7 @@ def server_icons(public_base: str | None) -> list[Icon]:
 
 def mount_icons(server: MCPServer) -> None:
     async def png(_request: Request) -> Response:
-        return Response(ICON_PNG, media_type="image/png")
+        return Response(icon_png(), media_type="image/png")
 
     async def svg(_request: Request) -> Response:
         return Response(ICON_SVG.strip(), media_type="image/svg+xml")

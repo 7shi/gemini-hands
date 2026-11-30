@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 import secrets
 import time
@@ -28,16 +29,30 @@ ALLOWED_REDIRECT_HOSTS = {
     "127.0.0.1",
     "::1",
 }
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _GOOGLE_REDIRECT_HOST = re.compile(r"^oauth-redirect(?:-[a-z0-9]+)?\.googleusercontent\.com$", re.I)
 ACCESS_TTL = 60 * 60
 REFRESH_TTL = 30 * 24 * 60 * 60
 CODE_TTL = 5 * 60
+PENDING_TTL = 10 * 60
+MAX_CLIENTS = 256
+MAX_PENDING = 256
+MAX_TOKENS = 512
+MAX_APPROVE_ATTEMPTS = 5
 
 
 @dataclass
 class _Grace:
     token: RefreshToken
     until: float
+
+
+@dataclass
+class _Pending:
+    client: OAuthClientInformationFull
+    params: AuthorizationParams
+    expires_at: float
+    attempts: int = 0
 
 
 class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
@@ -47,7 +62,7 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         self.approval_base_url = approval_base_url.rstrip("/")
         self.grace_seconds = grace_seconds
         self.clients: dict[str, OAuthClientInformationFull] = {}
-        self.pending: dict[str, tuple[OAuthClientInformationFull, AuthorizationParams]] = {}
+        self.pending: dict[str, _Pending] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.access_tokens: dict[str, AccessToken] = {}
         self.refresh_tokens: dict[str, RefreshToken] = {}
@@ -62,6 +77,9 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         for uri in client_info.redirect_uris or []:
             if not redirect_allowed(str(uri)):
                 raise RegistrationError("invalid_redirect_uri", f"Redirect host is not allowed: {uri}")
+        if client_info.client_id not in self.clients and len(self.clients) >= MAX_CLIENTS:
+            oldest = next(iter(self.clients))
+            del self.clients[oldest]
         self.clients[client_info.client_id] = client_info
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
@@ -69,13 +87,22 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             raise AuthorizeError("invalid_request", "Redirect host is not allowed")
         if params.resource and params.resource not in self.resource_urls:
             raise AuthorizeError("invalid_target", "Unknown OAuth resource")
+        self._prune_pending()
+        if len(self.pending) >= MAX_PENDING:
+            oldest = next(iter(self.pending))
+            del self.pending[oldest]
         txn = secrets.token_urlsafe(24)
-        self.pending[txn] = (client, params)
+        self.pending[txn] = _Pending(client=client, params=params, expires_at=time.time() + PENDING_TTL)
         return f"{self.approval_base_url}/oauth/approve?txn={txn}"
 
     def approval_page(self, txn: str, error: str | None = None) -> str:
-        if txn not in self.pending:
+        self._prune_pending()
+        pending = self.pending.get(txn)
+        if pending is None:
             return f"<p>{_escape(t('oauth.expired'))}</p>"
+        client_label = pending.client.client_name or pending.client.client_id or "Unknown client"
+        redirect_label = str(pending.params.redirect_uri)
+        scope_label = " ".join(pending.params.scopes or ["gemini-hands"])
         message = f"<p>{_escape(error)}</p>" if error else ""
         return f"""<!doctype html>
 <meta charset="utf-8">
@@ -83,6 +110,11 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
 <main>
   <h1>{_escape(t("oauth.title"))}</h1>
   {message}
+  <dl>
+    <dt>Client</dt><dd><code>{_escape(client_label)}</code></dd>
+    <dt>Redirect</dt><dd><code>{_escape(redirect_label)}</code></dd>
+    <dt>Scopes</dt><dd><code>{_escape(scope_label)}</code></dd>
+  </dl>
   <p>{_escape(t("oauth.hint"))} <code>gemini-hands password</code></p>
   <form method="post">
     <input type="hidden" name="txn" value="{_escape(txn)}">
@@ -92,13 +124,19 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
 </main>"""
 
     def approve(self, txn: str, password: str) -> str:
+        self._prune_pending()
         pending = self.pending.get(txn)
         if pending is None:
             raise AuthorizeError("invalid_request", "Unknown approval request")
         if not secrets_match(password, self.owner_token):
+            pending.attempts += 1
+            if pending.attempts >= MAX_APPROVE_ATTEMPTS:
+                del self.pending[txn]
+                raise AuthorizeError("access_denied", "Too many failed attempts; start authorization again")
             raise AuthorizeError("access_denied", "The owner password was not accepted")
-        client, params = pending
+        client, params = pending.client, pending.params
         del self.pending[txn]
+        self._prune_codes()
         code = secrets.token_urlsafe(32)
         self.codes[code] = AuthorizationCode(
             code=code,
@@ -121,7 +159,12 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
         found = self.codes.get(authorization_code)
-        if found is None or found.client_id != client.client_id or found.expires_at < time.time():
+        if found is None:
+            return None
+        if found.expires_at < time.time():
+            self.codes.pop(authorization_code, None)
+            return None
+        if found.client_id != client.client_id:
             return None
         return found
 
@@ -142,6 +185,8 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         if found.client_id != client.client_id:
             return None
         if found.expires_at is not None and found.expires_at < int(time.time()):
+            self.refresh_tokens.pop(refresh_token, None)
+            self.grace.pop(refresh_token, None)
             return None
         return found
 
@@ -175,6 +220,7 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             self.grace.pop(token.token, None)
 
     def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
+        self._prune_tokens()
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
         now = int(time.time())
@@ -202,6 +248,29 @@ class OwnerOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             refresh_token=refresh,
         )
 
+    def _prune_pending(self) -> None:
+        now = time.time()
+        expired = [key for key, item in self.pending.items() if item.expires_at < now]
+        for key in expired:
+            del self.pending[key]
+
+    def _prune_codes(self) -> None:
+        now = time.time()
+        expired = [key for key, item in self.codes.items() if item.expires_at < now]
+        for key in expired:
+            del self.codes[key]
+
+    def _prune_tokens(self) -> None:
+        now = int(time.time())
+        for store in (self.access_tokens, self.refresh_tokens):
+            expired = [key for key, item in store.items() if item.expires_at is not None and item.expires_at < now]
+            for key in expired:
+                del store[key]
+            while len(store) >= MAX_TOKENS:
+                oldest = next(iter(store))
+                del store[oldest]
+        self._drop_expired_grace()
+
     def _drop_expired_grace(self) -> None:
         now = time.time()
         expired = [key for key, item in self.grace.items() if item.until < now]
@@ -214,7 +283,9 @@ def redirect_allowed(uri: str) -> bool:
     host = (parsed.hostname or "").lower()
     if not host:
         return False
-    if parsed.scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+    if host in _LOOPBACK_HOSTS:
+        return parsed.scheme in {"http", "https"}
+    if parsed.scheme != "https":
         return False
     if host in ALLOWED_REDIRECT_HOSTS:
         return True
@@ -222,11 +293,4 @@ def redirect_allowed(uri: str) -> bool:
 
 
 def _escape(value: str) -> str:
-    return (
-        value.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
-
-
+    return html.escape(value, quote=True)

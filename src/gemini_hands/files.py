@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -7,12 +10,22 @@ from mcp.server.mcpserver.exceptions import ToolError
 MAX_LINES = 800
 MAX_BYTES = 46_080
 MAX_FILE_BYTES = 100 * 1024 * 1024
+_BOM = b"\xef\xbb\xbf"
+
+
+def _read_umask() -> int:
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+_UMASK = _read_umask()
 
 
 def absolute_path(raw: str) -> Path:
     if not raw.startswith("/"):
         raise ToolError("Path must be an absolute path")
-    return Path(raw)
+    return Path(os.path.normpath(raw))
 
 
 def read_file(path: Path, start_line: int | None, end_line: int | None, byte_offset: int | None) -> str:
@@ -54,10 +67,9 @@ def read_file(path: Path, start_line: int | None, end_line: int | None, byte_off
         encoded = encoded[offset:]
         body = encoded.decode("utf-8", errors="replace")
     truncated = False
-    if len(body.encode("utf-8")) > MAX_BYTES:
-        raw = body.encode("utf-8")[:MAX_BYTES]
-        while raw and (raw[-1] & 0xC0) == 0x80:
-            raw = raw[:-1]
+    raw_body = body.encode("utf-8")
+    if len(raw_body) > MAX_BYTES:
+        raw = _trim_utf8_bytes(raw_body, MAX_BYTES)
         body = raw.decode("utf-8", errors="replace")
         truncated = True
     header = f"{len(chosen)} lines from {path}"
@@ -69,19 +81,23 @@ def read_file(path: Path, start_line: int | None, end_line: int | None, byte_off
 def write_file(path: Path, content: str, overwrite: bool, append: bool) -> str:
     if overwrite and append:
         raise ToolError("Overwrite and Append cannot both be true")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.is_dir():
+        raise ToolError("path is a directory, not a file")
     if path.exists() and not overwrite and not append:
         raise ToolError("file already exists. Set Overwrite or Append to true")
-    mode = path.stat().st_mode if path.exists() else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
     if append and path.exists():
-        existing = path.read_text(encoding="utf-8", errors="replace")
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        path.write_text(existing + content, encoding="utf-8")
+        prefix = b""
+        if path.stat().st_size:
+            with path.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    prefix = b"\n"
+        with path.open("ab") as handle:
+            handle.write(prefix + data)
     else:
-        path.write_text(content, encoding="utf-8")
-    if mode is not None:
-        path.chmod(mode)
+        atomic_write(path, data)
     return f"Wrote {path} ({path.stat().st_size} bytes)"
 
 
@@ -90,7 +106,9 @@ def edit_file(path: Path, target: str, replacement: str) -> str:
         raise ToolError("Target must not be empty")
     if not path.is_file():
         raise ToolError("file does not exist")
-    original = path.read_text(encoding="utf-8", errors="replace")
+    raw = path.read_bytes()
+    bom = _BOM if raw.startswith(_BOM) else b""
+    original = _decode_strict(raw[len(bom):], path)
     count = original.count(target)
     if count == 0:
         normalized = original.replace("\r\n", "\n")
@@ -103,5 +121,51 @@ def edit_file(path: Path, target: str, replacement: str) -> str:
             updated = updated.replace("\n", "\r\n")
     else:
         updated = original.replace(target, replacement)
-    path.write_text(updated, encoding="utf-8")
+    atomic_write(path, bom + updated.encode("utf-8"))
     return f"Replaced {count} occurrence(s) in {path}"
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Write through a temporary file and rename, so a crash never leaves half a file.
+
+    A symlink is followed: the file it points to is replaced, the link stays.
+    """
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path
+    mode = target.stat().st_mode & 0o7777 if target.exists() else 0o666 & ~_UMASK
+    fd, temp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def _decode_strict(data: bytes, path: Path) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ToolError(
+            f"{path} is not valid UTF-8 (bad byte at offset {error.start}). It was left unchanged so its "
+            "encoding is not damaged. Convert it first (for example with iconv) or edit it with run_command."
+        ) from error
+
+
+def _trim_utf8_bytes(data: bytes, limit: int) -> bytes:
+    """Slice UTF-8 bytes at ``limit`` without splitting a multi-byte character."""
+    raw = data[:limit]
+    i = len(raw)
+    while i > 0 and (raw[i - 1] & 0xC0) == 0x80:
+        i -= 1
+    if i > 0:
+        lead = raw[i - 1]
+        if lead >= 0xC0:
+            expected = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+            if len(raw) - (i - 1) < expected:
+                return raw[: i - 1]
+    return raw

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
-from gemini_hands.config import config_dir
+from gemini_hands.config import ConfigError, config_dir
 
 
 def auth_path(env: dict[str, str] | None = None) -> Path:
@@ -18,15 +21,34 @@ def auth_path(env: dict[str, str] | None = None) -> Path:
 def ensure_owner_token(env: dict[str, str] | None = None) -> tuple[str, bool]:
     path = auth_path(env)
     if path.exists():
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ConfigError(f"Auth file is not valid JSON: {path}") from error
+        if not isinstance(raw, dict):
+            raise ConfigError(f"Auth file must be a JSON object: {path}")
         token = str(raw.get("ownerToken", "")).strip()
         if len(token) >= 16:
             return token, False
     token = secrets.token_urlsafe(24)
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    path.write_text(json.dumps({"ownerToken": token}, indent=2) + "\n", encoding="utf-8")
-    path.chmod(0o600)
+    _write_secret_file(path, json.dumps({"ownerToken": token}, indent=2) + "\n")
     return token, True
+
+
+def _write_secret_file(path: Path, text: str) -> None:
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        os.chmod(temp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
 
 
 def load_owner_token(env: dict[str, str] | None = None) -> str:

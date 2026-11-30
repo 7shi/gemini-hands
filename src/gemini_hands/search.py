@@ -8,6 +8,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", "dist"}
 MAX_LIST = 500
 MAX_HITS = 100
+MAX_GREP_FILE_BYTES = 10 * 1024 * 1024
 
 
 def list_dir(path: Path) -> str:
@@ -30,15 +31,23 @@ def grep_search(path: Path, query: str, case_insensitive: bool, is_regex: bool) 
     import re
 
     flags = re.IGNORECASE if case_insensitive else 0
-    pattern = re.compile(query if is_regex else re.escape(query), flags)
+    try:
+        pattern = re.compile(query if is_regex else re.escape(query), flags)
+    except re.error as error:
+        raise ToolError(f"invalid regular expression: {error}") from error
     hits: list[str] = []
     for file_path in _files(path):
         try:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
+            if file_path.stat().st_size > MAX_GREP_FILE_BYTES:
+                continue
+            with file_path.open("rb") as handle:
+                head = handle.read(2048)
+                if b"\0" in head:
+                    continue
+                raw = head + handle.read()
         except OSError:
             continue
-        if "\0" in text[:2000]:
-            continue
+        text = raw.decode("utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), start=1):
             if pattern.search(line):
                 hits.append(f"{file_path}:{number}:{line[:240]}")

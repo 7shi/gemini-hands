@@ -109,9 +109,14 @@ def listen_host_for(config: Config) -> str:
     return config.listen_host or "127.0.0.1"
 
 
+def _socket_family(host: str) -> socket.AddressFamily:
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
 def port_is_free(port: int, host: str = "127.0.0.1") -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock = socket.socket(_socket_family(host), socket.SOCK_STREAM)
     try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
     except OSError:
         return False
@@ -161,9 +166,11 @@ def take_listen_socket(host: str, preferred: int) -> tuple[socket.socket, int, s
             )
         )
     first_holder = None if port_is_free(preferred, host) else listen_holder(preferred) or f"{host}:{preferred}"
-    for port in range(preferred, preferred + 30):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = _socket_family(host)
+    for port in range(preferred, min(preferred + 30, 65536)):
+        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, port))
         except OSError:
             sock.close()
@@ -327,23 +334,29 @@ def bind_for_serve(config: Config, opener=start_quick_tunnel, funnel=enable_funn
         require_tunnel_tools(config)
     host = listen_host_for(config)
     sock, port, holder = take_listen_socket(host, config.listen_port)
-    changed = False
-    if port != config.listen_port:
-        extra = f" ({holder})" if holder and config.language == "en" else f"（{holder}）" if holder else ""
-        print(t("cli.port_in_use", language=config.language, preferred=config.listen_port, extra=extra, port=port))
-        config = replace(config, listen_port=port)
-        changed = True
     handle = None
-    if needs_auto_tunnel(config):
-        handle = opener(config.listen_port)
-        config = replace(config, public_base_url=normalize_public_base_url(handle.url))
-        changed = True
-        atexit.register(handle.close)
-    elif needs_funnel(config):
-        url = normalize_public_base_url(funnel(config.listen_port))
-        if url != config.public_base_url:
-            config = replace(config, public_base_url=url)
+    try:
+        changed = False
+        if port != config.listen_port:
+            extra = f" ({holder})" if holder and config.language == "en" else f"（{holder}）" if holder else ""
+            print(t("cli.port_in_use", language=config.language, preferred=config.listen_port, extra=extra, port=port))
+            config = replace(config, listen_port=port)
             changed = True
-    if changed:
-        write_config(config)
+        if needs_auto_tunnel(config):
+            handle = opener(config.listen_port)
+            config = replace(config, public_base_url=normalize_public_base_url(handle.url))
+            changed = True
+            atexit.register(handle.close)
+        elif needs_funnel(config):
+            url = normalize_public_base_url(funnel(config.listen_port))
+            if url != config.public_base_url:
+                config = replace(config, public_base_url=url)
+                changed = True
+        if changed:
+            write_config(config)
+    except BaseException:
+        sock.close()
+        if handle is not None:
+            handle.close()
+        raise
     return ServeBind(config, handle, sock)

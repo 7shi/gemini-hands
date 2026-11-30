@@ -52,22 +52,22 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
     )
     mount_tools(server, runtime)
     mount_icons(server)
-    mount_web(server, WebGate(owner, runtime))
+    mount_web(server, WebGate(owner, runtime), secure=endpoint.connect != "local")
     if provider is not None:
         mount_approval(server, provider)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "ok": True,
-                "connect": endpoint.connect,
-                "listen": f"{endpoint.listen_host}:{endpoint.listen_port}",
-                "mcp": list(endpoint.mcp_urls),
-                "workspace": config.workspace,
-                "tools": True,
-            }
-        )
+        payload: dict[str, object] = {
+            "ok": True,
+            "connect": endpoint.connect,
+            "tools": True,
+        }
+        if endpoint.connect == "local":
+            payload["listen"] = f"{endpoint.listen_host}:{endpoint.listen_port}"
+            payload["mcp"] = list(endpoint.mcp_urls)
+            payload["workspace"] = config.workspace
+        return JSONResponse(payload)
 
     @server.tool(name="server_info", description="Report how this machine is reachable. Does not read files or run commands.")
     def server_info() -> str:
@@ -108,10 +108,10 @@ def http_app(config: Config, runtime: Runtime | None = None) -> tuple[Starlette,
 def serve(config: Config, sock=None) -> None:
     import uvicorn
 
-    from gemini_hands.i18n import set_language
+    from gemini_hands.i18n import apply_config_language
 
-    set_language(config.language)
-    app, endpoint, _runtime = http_app(config)
+    apply_config_language(config.language)
+    app, endpoint, runtime = http_app(config)
     server_config = uvicorn.Config(
         app,
         host=endpoint.listen_host,
@@ -120,7 +120,10 @@ def serve(config: Config, sock=None) -> None:
     )
     server = uvicorn.Server(server_config)
     sockets = [sock] if sock is not None else None
-    server.run(sockets=sockets)
+    try:
+        server.run(sockets=sockets)
+    finally:
+        runtime.kill_all()
 
 
 def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
@@ -137,4 +140,7 @@ def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
 
     for tool in server._tool_manager.list_tools():
         tool.parameters = clean_gemini_schema(tool.parameters)
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    finally:
+        runtime.kill_all()

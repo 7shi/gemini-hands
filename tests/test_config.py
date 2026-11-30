@@ -117,6 +117,20 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(loaded.connect, "local")
             self.assertTrue((Path(tmp) / "config.json").is_file())
 
+    def test_parse_set_pairs_accepts_space_separated_single_pair(self) -> None:
+        from gemini_hands.config import parse_set_pairs
+
+        self.assertEqual(parse_set_pairs(["workspace", "/tmp"]), {"workspace": "/tmp"})
+        self.assertEqual(parse_set_pairs(["port", "8080"]), {"listenPort": 8080})
+
+    def test_env_lang_overrides_config_language(self) -> None:
+        from gemini_hands.i18n import apply_config_language, current_language
+
+        apply_config_language("zh", {"GEMINI_HANDS_LANG": "en"})
+        self.assertEqual(current_language(), "en")
+        apply_config_language("zh", {})
+        self.assertEqual(current_language(), "zh")
+
 
 if __name__ == "__main__":
     unittest.main()

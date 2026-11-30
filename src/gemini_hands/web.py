@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import secrets
 import time
 
@@ -13,6 +14,9 @@ from gemini_hands.runtime import Runtime
 
 COOKIE = "gemini_hands_web"
 SESSION_TTL = 12 * 60 * 60
+MAX_SESSIONS = 64
+MAX_LOGIN_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 60.0
 
 
 class WebGate:
@@ -20,6 +24,7 @@ class WebGate:
         self.owner_token = owner_token
         self.runtime = runtime
         self.sessions: dict[str, float] = {}
+        self._failures: list[float] = []
 
     def allow(self, request: Request) -> bool:
         token = _cookie(request.headers.get("cookie"), COOKIE)
@@ -31,28 +36,63 @@ class WebGate:
             return False
         return True
 
+    def is_throttled(self) -> bool:
+        now = time.monotonic()
+        cutoff = now - LOGIN_WINDOW_SECONDS
+        self._failures = [stamp for stamp in self._failures if stamp >= cutoff]
+        return len(self._failures) >= MAX_LOGIN_FAILURES
 
-def mount_web(server: MCPServer, gate: WebGate) -> None:
+    def record_failure(self) -> None:
+        self._failures.append(time.monotonic())
+
+    def issue_session(self) -> str:
+        now = time.time()
+        expired = [key for key, exp in self.sessions.items() if exp < now]
+        for key in expired:
+            del self.sessions[key]
+        while len(self.sessions) >= MAX_SESSIONS:
+            oldest = next(iter(self.sessions))
+            del self.sessions[oldest]
+        token = secrets.token_urlsafe(24)
+        self.sessions[token] = now + SESSION_TTL
+        return token
+
+
+def mount_web(server: MCPServer, gate: WebGate, *, secure: bool = False) -> None:
     @server.custom_route("/web/login", methods=["GET", "POST"])
     async def login(request: Request) -> Response:
         error = None
+        status = 200
         if request.method == "POST":
-            form = await request.form()
-            password = str(form.get("owner_token", ""))
-            if secrets_match(password, gate.owner_token):
-                token = secrets.token_urlsafe(24)
-                gate.sessions[token] = time.time() + SESSION_TTL
-                response = RedirectResponse("/web", status_code=303)
-                response.set_cookie(COOKIE, token, httponly=True, samesite="lax", path="/web")
-                return response
-            error = t("web.bad_password")
+            if gate.is_throttled():
+                error = "Too many failed login attempts. Try again in a minute."
+                status = 429
+            else:
+                form = await request.form()
+                password = str(form.get("owner_token", ""))
+                if secrets_match(password, gate.owner_token):
+                    token = gate.issue_session()
+                    response = RedirectResponse("/web", status_code=303)
+                    response.set_cookie(
+                        COOKIE,
+                        token,
+                        httponly=True,
+                        secure=secure,
+                        samesite="lax",
+                        path="/web",
+                    )
+                    return response
+                gate.record_failure()
+                error = t("web.bad_password")
+                status = 401
         message = f"<p>{_esc(error)}</p>" if error else ""
         return HTMLResponse(
             "<!doctype html><meta charset=utf-8><title>Gemini Hands</title>"
             f"<main><h1>Gemini Hands</h1>{message}"
             f"<p>{_esc(t('web.hint'))} <code>gemini-hands password</code></p>"
             f'<form method="post"><label>{_esc(t("web.password"))} <input name="owner_token" type="password" autofocus required></label>'
-            f"<button>{_esc(t('web.enter'))}</button></form></main>"
+            f"<button>{_esc(t('web.enter'))}</button></form></main>",
+            status_code=status,
         )
 
     @server.custom_route("/web", methods=["GET"])
@@ -64,7 +104,7 @@ def mount_web(server: MCPServer, gate: WebGate) -> None:
             mark = t("web.error") if call.is_error else t("web.ok")
             rows.append(
                 f"<tr><td>{_esc(call.at)}</td><td>{_esc(call.session_id[:12])}</td>"
-                f"<td>{_esc(call.tool)}</td><td>{mark}</td><td><pre>{_esc(call.output)}</pre></td></tr>"
+                f"<td>{_esc(call.tool)}</td><td>{_esc(mark)}</td><td><pre>{_esc(call.output)}</pre></td></tr>"
             )
         kills = []
         for task in gate.runtime.running_tasks():
@@ -105,7 +145,7 @@ def mount_approval(server: MCPServer, provider: object) -> None:
         return
 
     @server.custom_route("/oauth/approve", methods=["GET", "POST"])
-    async def approve(request: Request) -> HTMLResponse:
+    async def approve(request: Request) -> Response:
         if request.method == "GET":
             txn = request.query_params.get("txn", "")
             return HTMLResponse(provider.approval_page(txn))
@@ -130,4 +170,4 @@ def _cookie(header: str | None, name: str) -> str | None:
 
 
 def _esc(value: str) -> str:
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return html.escape(value, quote=True)

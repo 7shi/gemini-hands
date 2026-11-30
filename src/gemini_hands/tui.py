@@ -152,6 +152,7 @@ class FormScreen(Screen[None]):
                 self.existing.hold_ms if self.existing else 45_000,
                 self.query_one("#workspace", Input).value,
                 language,
+                listen_host=self.existing.listen_host if self.existing else None,
             )
         except ConfigError as error:
             self.query_one("#error", Static).update(str(error))

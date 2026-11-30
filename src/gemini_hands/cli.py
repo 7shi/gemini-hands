@@ -19,7 +19,7 @@ from gemini_hands.config import (
     write_config,
 )
 from gemini_hands.doctor import doctor_report
-from gemini_hands.i18n import DEFAULT_LANGUAGE, LANGUAGES, activate_language, set_language, t
+from gemini_hands.i18n import DEFAULT_LANGUAGE, LANGUAGES, activate_language, apply_config_language, t
 from gemini_hands.instance import AlreadyRunning, clear_instance, find_running_server, format_live, record_instance, stop_running_server
 from gemini_hands.server import serve, serve_stdio
 from gemini_hands.setup_flow import client_lines
@@ -61,6 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     setter.add_argument("--port", type=int, default=None)
     setter.add_argument("--listen-host", default=None)
     setter.add_argument("--workspace", default=None)
+    setter.add_argument("--hold-ms", type=int, default=None)
     setter.add_argument("--language", choices=LANGUAGES, default=None)
 
     serve_parser = sub.add_parser("serve", help=t("cli.serve"))
@@ -109,7 +110,7 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _use(config: Config) -> Config:
-    set_language(config.language)
+    apply_config_language(config.language)
     return config
 
 
@@ -186,6 +187,8 @@ def run_config_set(args: argparse.Namespace) -> None:
         updates["listenHost"] = args.listen_host or None
     if args.public_url is not None:
         updates["publicBaseUrl"] = args.public_url or None
+    if args.hold_ms is not None:
+        updates["holdMs"] = args.hold_ms
     if args.language is not None:
         updates["language"] = args.language
     if not updates:
@@ -227,11 +230,12 @@ def print_urls() -> None:
 
 
 def stop_server() -> None:
+    config = None
     try:
-        _use(load_config())
+        config = _use(load_config())
     except ConfigError:
         pass
-    live = stop_running_server()
+    live = stop_running_server(config)
     if live is None:
         print(t("cli.not_running"))
         return

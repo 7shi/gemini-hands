@@ -21,8 +21,6 @@
 - One HTTP process per machine. Destructive commands are refused until you `Confirm`. Sessions claim write paths
 - UI language defaults to **English**; switch to Chinese in the setup screen or with `language=zh`
 
-Private repo: <https://github.com/luckfu/gemini-hands>. The sibling Node project `gemini-space` is read-only reference and is not modified.
-
 ## Contents
 
 - [Requirements](#requirements)
@@ -45,6 +43,7 @@ Private repo: <https://github.com/luckfu/gemini-hands>. The sibling Node project
 
 ## Requirements
 
+- macOS or Linux
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - Gemini on the web: an HTTPS hostname (Tailscale Funnel or Cloudflare is enough)
@@ -274,7 +273,7 @@ Arguments are PascalCase. Paths must be absolute. There is no separate “open w
 | `list_dir` | List a directory |
 | `grep_search` | Search file contents; regex and case-insensitive flags |
 | `find_by_name` | Glob filenames, e.g. `*.py` |
-| `run_command` | Run zsh in the workspace. Non-daemons wait; timeout returns a task id |
+| `run_command` | Run zsh (falls back to `/bin/sh`) in the workspace. Non-daemons wait; timeout returns a task id |
 | `manage_task` | `list` / `status` / `send_input` / `kill` background commands |
 | `execute` | Code Mode: async Python calling `await tools.read_file({"Path": "…"})` |
 | `poll_execution` | Wait on a running `execute` |
@@ -293,7 +292,7 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 **Session isolation.** A Gemini session that wrote a path claims it. Another session cannot write that path or a child of it.
 
-**Destructive commands.** `rm -rf` aimed at `/`, `~`, `*`, plus `mkfs` / `shutdown` / `reboot` / `dd` and similar, are refused. After you agree in the chat, retry the same command with `Confirm: true`.
+**Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. After you agree in the chat, retry the same command with `Confirm: true`.
 
 **Code Mode.** Use `execute` to touch many files from one async Python snippet calling `tools.*`. At most 64 tool calls, 6 concurrent.
 

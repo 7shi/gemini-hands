@@ -77,6 +77,24 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
                 resource="https://space.example/mcp",
             ))
 
+    async def test_loopback_redirects_reject_non_http_schemes(self) -> None:
+        self.assertTrue(redirect_allowed("http://localhost:8080/cb"))
+        self.assertTrue(redirect_allowed("https://127.0.0.1/cb"))
+        self.assertFalse(redirect_allowed("javascript://localhost/%0aalert(1)"))
+        self.assertFalse(redirect_allowed("file://localhost/etc/passwd"))
+        self.assertFalse(redirect_allowed("ftp://127.0.0.1/x"))
+
+    async def test_approval_page_shows_client_and_expires_after_repeated_failures(self) -> None:
+        provider, client = _provider()
+        txn = await _txn(provider, client)
+        page = provider.approval_page(txn)
+        self.assertIn("gemini", page)
+        self.assertIn("https://gemini.google.com/callback", page)
+        for _ in range(5):
+            with self.assertRaises(AuthorizeError):
+                provider.approve(txn, "wrong")
+        self.assertNotIn(txn, provider.pending)
+
 
 def _provider() -> tuple[OwnerOAuthProvider, OAuthClientInformationFull]:
     provider = OwnerOAuthProvider(

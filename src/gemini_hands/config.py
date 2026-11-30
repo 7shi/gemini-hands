@@ -169,6 +169,13 @@ def apply_updates(config: Config, updates: dict[str, Any]) -> Config:
 
 
 def parse_set_pairs(pairs: list[str]) -> dict[str, Any]:
+    if (
+        len(pairs) == 2
+        and "=" not in pairs[0]
+        and "=" not in pairs[1]
+        and pairs[0].strip().lower() in CONFIG_SET_KEYS
+    ):
+        pairs = [f"{pairs[0]}={pairs[1]}"]
     updates: dict[str, Any] = {}
     for item in pairs:
         if "=" not in item:

@@ -195,3 +195,27 @@ class TunnelTests(unittest.TestCase):
         proc.poll.return_value = None
         TunnelHandle("https://x.trycloudflare.com", proc).close()
         proc.terminate.assert_called_once()
+
+    def test_bind_for_serve_closes_socket_when_tunnel_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            os.environ["GEMINI_HANDS_HOME"] = home
+            self.addCleanup(os.environ.pop, "GEMINI_HANDS_HOME", None)
+            opened_sockets: list[object] = []
+
+            from gemini_hands.tunnel import take_listen_socket as real_take
+
+            def tracking_take(host: str, preferred: int):
+                sock, port, holder = real_take(host, preferred)
+                opened_sockets.append(sock)
+                return sock, port, holder
+
+            from unittest.mock import patch
+
+            with patch("gemini_hands.tunnel.take_listen_socket", side_effect=tracking_take):
+                with self.assertRaises(ConfigError):
+                    bind_for_serve(
+                        Config(connect="tailscale", listen_port=0),
+                        funnel=lambda _port: (_ for _ in ()).throw(ConfigError("boom")),
+                    )
+            self.assertEqual(len(opened_sockets), 1)
+            self.assertEqual(opened_sockets[0].fileno(), -1)

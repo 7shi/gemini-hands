@@ -34,8 +34,9 @@ class SetupFlowTests(unittest.TestCase):
 
     def test_form_keeps_a_manual_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            config = config_from_form("local", "7676", "", workspace=folder)
+            config = config_from_form("local", "7676", "", workspace=folder, listen_host="10.0.0.5")
             self.assertEqual(config.workspace, str(Path(folder).resolve()))
+            self.assertEqual(config.listen_host, "10.0.0.5")
 
     def test_remote_form_requires_https(self) -> None:
         from gemini_hands.config import ConfigError

@@ -21,8 +21,6 @@
 - 同一台机器只跑一份 HTTP。破坏性命令默认拒绝，直到 `Confirm`。会话会认领写过的路径
 - 界面语言默认 **English**；设置页或 `language=zh` 可改成中文
 
-仓库：<https://github.com/luckfu/gemini-hands>。旁边的 Node 项目 `gemini-space` 是只读对照，本项目不改它。
-
 ## 目录
 
 - [要求](#要求)
@@ -45,6 +43,7 @@
 
 ## 要求
 
+- macOS 或 Linux
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - 网页版 Gemini：HTTPS 主机名（Tailscale Funnel 或 Cloudflare 即可）
@@ -274,7 +273,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 | `list_dir` | 列目录 |
 | `grep_search` | 搜文件内容，可正则、可忽略大小写 |
 | `find_by_name` | 按 glob 找文件名，例如 `*.py` |
-| `run_command` | 在工作目录跑 zsh。非守护进程会先等；超时返回 task id |
+| `run_command` | 在工作目录跑 zsh（无 zsh 时回退 `/bin/sh`）。非守护进程会先等；超时返回 task id |
 | `manage_task` | `list` / `status` / `send_input` / `kill` 后台命令 |
 | `execute` | Code Mode：一段 async Python，里面 `await tools.read_file({"Path": "…"})` |
 | `poll_execution` | 等还在跑的 `execute` |
@@ -287,13 +286,13 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 ## 行为约定
 
-**工作目录。** `run_command` 的 cwd 是 `workspace`，默认家目录。读写真文件仍用绝对路径，可以指向工作目录之外。
+**工作目录。** `run_command` 的 cwd 是 `workspace`，默认家目录。读写文件仍用绝对路径，可以指向工作目录之外。
 
 **等待。** 非守护命令在服务端等到结束，最长约 `holdMs`（默认 45 秒）。超时返回 task id，再用 `manage_task` + `Action=status` + `TaskId`。
 
 **会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
 
-**破坏性命令。** `rm -rf` 打到 `/`、`~`、`*`，以及 `mkfs` / `shutdown` / `reboot` / `dd` 等会先拒绝。对话里同意后，同一条命令加 `Confirm: true` 再试。
+**破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。对话里同意后，同一条命令加 `Confirm: true` 再试。
 
 **Code Mode。** 一次改很多文件用 `execute`，在 async Python 里调 `tools.*`。单次最多 64 次工具调用，最多 6 个并发。
 

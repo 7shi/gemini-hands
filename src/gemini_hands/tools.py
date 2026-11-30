@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from mcp.server.mcpserver.context import Context
@@ -160,46 +161,39 @@ async def dispatch(runtime: Runtime, session: Session, name: str, args: dict[str
 
 async def _dispatch(runtime: Runtime, session: Session, name: str, args: dict[str, Any]) -> str:
     if name == "read_file":
-        return files.read_file(
-            files.absolute_path(str(args.get("Path", ""))),
-            _optional_int(args.get("StartLine")),
-            _optional_int(args.get("EndLine")),
-            _optional_int(args.get("ByteOffset")),
-        )
+        path = files.absolute_path(str(args.get("Path", "")))
+        start_line = _optional_int(args.get("StartLine"), "StartLine")
+        end_line = _optional_int(args.get("EndLine"), "EndLine")
+        byte_offset = _optional_int(args.get("ByteOffset"), "ByteOffset")
+        return await asyncio.to_thread(files.read_file, path, start_line, end_line, byte_offset)
     if name in {"write_file", "edit_file"}:
         path = files.absolute_path(str(args.get("Path", "")))
-        with runtime.lock(path):
-            runtime.ensure_claim(session, path)
-            if name == "write_file":
-                content = args.get("Content")
-                return files.write_file(
-                    path,
-                    "" if content is None else str(content),
-                    bool(args.get("Overwrite")),
-                    bool(args.get("Append")),
-                )
-            return files.edit_file(path, str(args.get("Target", "")), str(args.get("Replacement", "")))
+        return await asyncio.to_thread(_write_or_edit, runtime, session, name, path, args)
     if name == "list_dir":
-        return search.list_dir(files.absolute_path(str(args.get("Path", ""))))
+        return await asyncio.to_thread(search.list_dir, files.absolute_path(str(args.get("Path", ""))))
     if name == "grep_search":
-        return search.grep_search(
+        return await asyncio.to_thread(
+            search.grep_search,
             files.absolute_path(str(args.get("Path", ""))),
             str(args.get("Query", "")),
             bool(args.get("CaseInsensitive")),
             bool(args.get("IsRegex")),
         )
     if name == "find_by_name":
-        return search.find_by_name(
+        return await asyncio.to_thread(
+            search.find_by_name,
             files.absolute_path(str(args.get("Path", ""))),
             str(args.get("Pattern", "")),
         )
     if name == "run_command":
+        raw_wait = args.get("WaitMsBeforeAsync")
+        wait_ms = 5000 if raw_wait is None else _required_int(raw_wait, "WaitMsBeforeAsync")
         return await commands.run_command(
             runtime,
             session,
             str(args.get("CommandLine", "")),
             bool(args.get("IsDaemon")),
-            int(args.get("WaitMsBeforeAsync") or 5000),
+            wait_ms,
             bool(args.get("Confirm")),
         )
     if name == "manage_task":
@@ -220,13 +214,27 @@ async def _dispatch(runtime: Runtime, session: Session, name: str, args: dict[st
         return _snapshot_text(snapshot)
     if name == "poll_execution":
         snapshot = await code_mode.poll_execution(
-            runtime, str(args.get("execution_id", "")), _yield_ms(runtime, args.get("yield_time_ms")),
+            runtime, session, str(args.get("execution_id", "")), _yield_ms(runtime, args.get("yield_time_ms")),
         )
         return _snapshot_text(snapshot)
     if name == "cancel_execution":
-        snapshot = await code_mode.cancel_execution(runtime, str(args.get("execution_id", "")))
+        snapshot = await code_mode.cancel_execution(runtime, session, str(args.get("execution_id", "")))
         return _snapshot_text(snapshot)
     raise ToolError(f"unknown tool {name}")
+
+
+def _write_or_edit(runtime: Runtime, session: Session, name: str, path: Any, args: dict[str, Any]) -> str:
+    with runtime.lock(path):
+        runtime.ensure_claim(session, path)
+        if name == "write_file":
+            content = args.get("Content")
+            return files.write_file(
+                path,
+                "" if content is None else str(content),
+                bool(args.get("Overwrite")),
+                bool(args.get("Append")),
+            )
+        return files.edit_file(path, str(args.get("Target", "")), str(args.get("Replacement", "")))
 
 
 async def _call(runtime: Runtime, ctx: Context, name: str, args: dict[str, Any]) -> str:
@@ -262,16 +270,25 @@ def _session_id(ctx: Context) -> str:
     return raw or "stateless"
 
 
-def _optional_int(value: object) -> int | None:
+def _required_int(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ToolError(f"{name} must be an integer")
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as error:
+        raise ToolError(f"{name} must be an integer") from error
+
+
+def _optional_int(value: object, name: str = "value") -> int | None:
     if value is None:
         return None
-    return int(value)
+    return _required_int(value, name)
 
 
 def _yield_ms(runtime: Runtime, value: object) -> int:
     if value is None:
         return runtime.hold_ms
-    parsed = int(value)
+    parsed = _required_int(value, "yield_time_ms")
     return min(runtime.hold_ms, max(200, parsed))
 
 

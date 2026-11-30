@@ -10,15 +10,14 @@ from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from gemini_hands.guard import destructive_reason, refuse_destructive
+
+__all__ = ["Activity", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
+
 MAX_ACTIVITY = 200
-DESTRUCTIVE_NEEDLES = (
-    "mkfs",
-    "shutdown",
-    "reboot",
-    "halt",
-    "diskutil erase",
-    "dd ",
-)
+MAX_DONE_TASKS = 20
+MAX_LOCKS = 512
+SESSION_IDLE_SECONDS = 2 * 60 * 60
 
 
 @dataclass
@@ -50,10 +49,14 @@ class Session:
     notices: list[tuple[str, str]] = field(default_factory=list)
     claims: set[Path] = field(default_factory=set)
     step: int = 0
+    last_seen: float = field(default_factory=time.monotonic)
 
     def next_step(self) -> int:
         self.step += 1
         return self.step
+
+    def busy(self) -> bool:
+        return any(task.status == "RUNNING" for task in self.tasks.values())
 
 
 class Runtime:
@@ -67,33 +70,49 @@ class Runtime:
         self._guard = threading.Lock()
 
     def session(self, session_id: str) -> Session:
+        now = time.monotonic()
         with self._guard:
+            self._drop_idle_sessions(now, keep=session_id)
             found = self.sessions.get(session_id)
             if found is None:
                 found = Session(session_id)
                 self.sessions[session_id] = found
+            found.last_seen = now
             return found
 
     def lock(self, path: Path) -> threading.Lock:
-        key = str(path)
+        key = str(_canonical(path))
         with self._guard:
             found = self._locks.get(key)
             if found is None:
+                if len(self._locks) >= MAX_LOCKS:
+                    stale = [k for k, lk in self._locks.items() if not lk.locked()]
+                    for k in stale[: len(self._locks) - MAX_LOCKS + 1]:
+                        del self._locks[k]
                 found = threading.Lock()
                 self._locks[key] = found
             return found
 
     def ensure_claim(self, session: Session, path: Path) -> None:
-        for other in self.sessions.values():
-            if other.session_id == session.session_id:
-                continue
-            for claimed in other.claims:
-                if path == claimed or _is_within(path, claimed) or _is_within(claimed, path):
-                    raise ToolError(
-                        f"{path} is claimed by another Gemini session ({other.session_id}). "
-                        "Work in a different directory, or wait until that session finishes."
-                    )
-        session.claims.add(path)
+        target = _canonical(path)
+        with self._guard:
+            for other in self.sessions.values():
+                if other.session_id == session.session_id:
+                    continue
+                for claimed in other.claims:
+                    if target == claimed or _is_within(target, claimed) or _is_within(claimed, target):
+                        raise ToolError(
+                            f"{path} is claimed by another Gemini session ({other.session_id}). "
+                            "Work in a different directory, or wait until that session finishes."
+                        )
+            session.claims.add(target)
+
+    def remember_task(self, session: Session, task: Task) -> None:
+        """Keep a backgrounded task, dropping the oldest finished ones."""
+        session.tasks[task.task_id] = task
+        finished = [key for key, item in session.tasks.items() if item.done.is_set() and item.status != "RUNNING"]
+        for key in finished[: max(0, len(finished) - MAX_DONE_TASKS)]:
+            del session.tasks[key]
 
     def record(self, session_id: str, tool: str, args: object, output: str, is_error: bool) -> None:
         self.activity.append(
@@ -110,21 +129,21 @@ class Runtime:
             del self.activity[: len(self.activity) - MAX_ACTIVITY]
 
     def take_notices(self, session: Session, skip_task: str | None = None) -> str:
-        kept: list[tuple[str, str]] = []
-        lines: list[str] = []
-        for task_id, text in session.notices:
-            if task_id == skip_task:
-                continue
-            lines.append(text)
-        session.notices = kept
+        """Return pending "task finished" notices once.
+
+        A notice for ``skip_task`` is dropped silently: the caller is already
+        returning that task's result.
+        """
+        lines = [text for task_id, text in session.notices if task_id != skip_task]
+        session.notices = []
         if not lines:
             return ""
         return "\n\n" + "\n\n".join(lines)
 
     def running_tasks(self) -> list[Task]:
         found: list[Task] = []
-        for session in self.sessions.values():
-            for task in session.tasks.values():
+        for session in list(self.sessions.values()):
+            for task in list(session.tasks.values()):
                 if task.status == "RUNNING":
                     found.append(task)
         return found
@@ -135,26 +154,37 @@ class Runtime:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
+                pass
+            except PermissionError:
                 proc.kill()
         task.status = "CANCELED"
 
+    def kill_all(self) -> int:
+        """Kill every command this server started. Used when the server stops."""
+        killed = 0
+        for task in self.running_tasks():
+            self.kill_task(task)
+            killed += 1
+        return killed
 
-def refuse_destructive(command: str, confirm: bool) -> None:
-    if confirm:
-        return
-    lowered = command.lower()
-    if any(needle in lowered for needle in DESTRUCTIVE_NEEDLES):
-        _refuse(command)
-    if "rm" in lowered and any(flag in lowered for flag in ("-rf", "-fr", "--recursive")):
-        if any(target in command for target in (" /", " ~", " *", "\t/", " $HOME")):
-            _refuse(command)
+    def _drop_idle_sessions(self, now: float, keep: str) -> None:
+        running = {
+            getattr(item, "session_id", None)
+            for item in self.executions.values()
+            if getattr(item, "status", "") == "running"
+        }
+        for session_id, session in list(self.sessions.items()):
+            if session_id == keep or session_id in running or session.busy():
+                continue
+            if now - session.last_seen > SESSION_IDLE_SECONDS:
+                del self.sessions[session_id]
 
 
-def _refuse(command: str) -> None:
-    raise ToolError(
-        "Refused a destructive command. Ask the user in the chat, then retry the same "
-        f"command with Confirm set to true. Command: {command}"
-    )
+def _canonical(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(os.path.normpath(path))
 
 
 def _is_within(path: Path, parent: Path) -> bool:

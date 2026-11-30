@@ -3,7 +3,7 @@ from __future__ import annotations
 import shutil
 
 from gemini_hands.config import ConfigError, Endpoint, load_config, resolve_endpoint
-from gemini_hands.i18n import set_language, t
+from gemini_hands.i18n import apply_config_language, t
 from gemini_hands.instance import find_running_server, format_live
 from gemini_hands.setup_flow import client_lines, detect_public_url
 from gemini_hands.tunnel import find_tailscale
@@ -12,7 +12,7 @@ from gemini_hands.tunnel import find_tailscale
 def doctor_report(env: dict[str, str] | None = None) -> tuple[int, str]:
     try:
         config = load_config(env)
-        set_language(config.language)
+        apply_config_language(config.language, env)
         endpoint = resolve_endpoint(config)
     except ConfigError as error:
         return 1, str(error)

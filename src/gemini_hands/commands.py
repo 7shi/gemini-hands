@@ -39,12 +39,13 @@ async def run_command(
         start_new_session=True,
     )
     task = Task(task_id=task_id, command=command, process=process)
+    runtime.remember_task(session, task)
     pump = asyncio.create_task(_pump(task, session))
     try:
         await asyncio.wait_for(task.done.wait(), timeout=hold / 1000)
     except TimeoutError:
         task.backgrounded = True
-        session.tasks[task_id] = task
+        runtime.remember_task(session, task)
         preview = _tail(task.output)
         return (
             f"Tool is running as a background task with task id: {task_id}\n"
@@ -52,6 +53,7 @@ async def run_command(
             f'Call manage_task with Action "status" and TaskId "{task_id}" to wait for it.'
         )
     await pump
+    session.tasks.pop(task_id, None)
     if task.status == "CANCELED":
         raise ToolError("Tool execution was canceled")
     return _finished(task)
@@ -112,13 +114,18 @@ async def _pump(task: Task, session: Session) -> None:
             task.status = "DONE"
             task.exit_code = code
         if task.backgrounded:
-            session.notices.append((task.task_id, f"Task {task.task_id} finished with code {code}."))
+            if task.status == "CANCELED":
+                session.notices.append((task.task_id, f"Task {task.task_id} was canceled."))
+            else:
+                session.notices.append((task.task_id, f"Task {task.task_id} finished with code {code}."))
         task.done.set()
 
 
 def _finished(task: Task) -> str:
     text = task.output.decode("utf-8", errors="replace")
     body = text if len(text.encode("utf-8")) <= MAX_RETURN_BYTES else _head_tail(text)
+    if task.status == "CANCELED":
+        return f"Command was canceled.\n\n{body or 'No output from the command.'}"
     code = task.exit_code if task.exit_code is not None else 0
     return f"Command exited with code {code}.\n\n{body or 'No output from the command.'}"
 
@@ -140,7 +147,7 @@ def _head_tail(text: str) -> str:
 def _workspace(runtime: Runtime) -> Path:
     path = runtime.workspace
     if path.exists() and not path.is_dir():
-        raise ToolError(f"工作目录不是文件夹: {path}")
+        raise ToolError(f"Workspace is not a directory: {path}")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
