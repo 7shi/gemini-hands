@@ -82,11 +82,12 @@ jobs:
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           notes='Single-file builds for Linux (x86_64, aarch64) and macOS (Apple Silicon). chmod +x the file and put it on PATH. Python and uv are not required. Linux x86_64 is built on Ubuntu 22.04; Linux aarch64 on Ubuntu 24.04. The macOS binary is unsigned.'
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "$tag" --notes "$notes"
+          if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GH_REPO" --title "$tag" --notes "$notes"
           fi
-          gh release upload "$tag" release/* --clobber
+          gh release upload "$tag" --repo "$GH_REPO" release/* --clobber
