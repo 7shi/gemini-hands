@@ -44,21 +44,40 @@
 ## Requirements
 
 - macOS or Linux
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/)
+- A release binary, or Python 3.12+ and [uv](https://docs.astral.sh/uv/) to run from a checkout
 - Gemini on the web: an HTTPS hostname (Tailscale Funnel or Cloudflare is enough)
 - Tailscale mode: signed-in Tailscale app, Funnel and HTTPS certificates enabled in the admin console
 - Cloudflare mode: `cloudflared` on `PATH` (no Cloudflare account)
 
 ## Install
 
+Download one file from [GitHub Releases](https://github.com/luckfu/gemini-hands/releases). It is a single executable. Python and uv are not required.
+
+| Machine | File |
+|---|---|
+| Linux x86_64 | `gemini-hands-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-macos-arm64` |
+
+```bash
+curl -L -o gemini-hands https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-linux-x86_64
+chmod +x gemini-hands
+sudo mv gemini-hands /usr/local/bin/gemini-hands
+gemini-hands serve
+```
+
+Pick the file that matches this machine. Linux x86_64 is built on Ubuntu 22.04 (glibc 2.35). Linux aarch64 is built on Ubuntu 24.04. The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
+
+From a checkout:
+
 ```bash
 git clone https://github.com/luckfu/gemini-hands.git
 cd gemini-hands
 uv sync
+uv run gemini-hands serve
 ```
 
-Then run `uv run gemini-hands …`. After you install the script, `gemini-hands` works on its own.
+Commands below are written as `uv run gemini-hands`. With the release binary, drop the `uv run` prefix.
 
 ## Five-minute start
 

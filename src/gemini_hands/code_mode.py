@@ -15,6 +15,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_hands._code_worker import validate_code_ast
+from gemini_hands._worker_flag import WORKER_FLAG
 from gemini_hands.runtime import Runtime, Session
 
 MAX_CALLS = 64
@@ -25,6 +26,17 @@ MAX_LOG_CHARS = 2000
 MAX_EXECUTION_SECONDS = 120.0
 _STREAM_LIMIT = 10 * 1024 * 1024
 _WORKER_SCRIPT = Path(__file__).with_name("_code_worker.py")
+
+
+def worker_command() -> list[str]:
+    """Start the isolated Code Mode worker.
+
+    A frozen build is the program itself, not a Python interpreter, so it
+    re-executes with ``WORKER_FLAG`` instead of launching ``_code_worker.py``.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, WORKER_FLAG]
+    return [sys.executable, str(_WORKER_SCRIPT)]
 
 
 @dataclass
@@ -107,8 +119,7 @@ async def _run_isolated(runtime: Runtime, session: Session, execution: Execution
         "PYTHONIOENCODING": "utf-8",
     }
     proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        str(_WORKER_SCRIPT),
+        *worker_command(),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

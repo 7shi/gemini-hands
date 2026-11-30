@@ -44,21 +44,40 @@
 ## 要求
 
 - macOS 或 Linux
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/)
+- 发布页上的二进制文件，或者从源码跑时需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)
 - 网页版 Gemini：HTTPS 主机名（Tailscale Funnel 或 Cloudflare 即可）
 - Tailscale 接法：已登录的 Tailscale，后台打开 Funnel 和 HTTPS 证书
 - Cloudflare 接法：`PATH` 里有 `cloudflared`（不需要 Cloudflare 账号）
 
 ## 安装
 
+从 [GitHub Releases](https://github.com/luckfu/gemini-hands/releases) 下载一个文件。它是单个可执行文件，不用装 Python 和 uv。
+
+| 机器 | 文件 |
+|---|---|
+| Linux x86_64 | `gemini-hands-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-macos-arm64` |
+
+```bash
+curl -L -o gemini-hands https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-linux-x86_64
+chmod +x gemini-hands
+sudo mv gemini-hands /usr/local/bin/gemini-hands
+gemini-hands serve
+```
+
+选和这台机器对应的那一个。Linux x86_64 在 Ubuntu 22.04 上构建（glibc 2.35），Linux aarch64 在 Ubuntu 24.04 上构建。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
+
+从源码跑：
+
 ```bash
 git clone https://github.com/luckfu/gemini-hands.git
 cd gemini-hands
 uv sync
+uv run gemini-hands serve
 ```
 
-之后用 `uv run gemini-hands …`。装成脚本后也可以直接 `gemini-hands`。
+下文命令写成 `uv run gemini-hands`。用发布页的二进制时，去掉前面的 `uv run`。
 
 ## 五分钟上手
 

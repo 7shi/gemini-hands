@@ -1,0 +1,92 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+          - os: macos-15
+            target: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install the project
+        run: uv sync --frozen
+
+      - name: Build the one-file executable
+        run: uv run --with pyinstaller pyinstaller --noconfirm --clean packaging/gemini-hands.spec
+
+      - name: Smoke-test the executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/gemini-hands"
+          chmod +x "$bin"
+          "$bin" --help >/dev/null
+          printf '%s\n' '{"code":"print(6 * 7)"}' | "$bin" --gemini-hands-code-worker > worker.out
+          if ! grep -q '"line": "42"' worker.out; then
+            echo "code worker output:" >&2
+            cat worker.out >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gemini-hands-${{ matrix.target }}
+          path: dist/gemini-hands
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: gemini-hands-*
+          merge-multiple: false
+
+      - name: Stage named binaries
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for dir in artifacts/gemini-hands-*; do
+            name=$(basename "$dir")
+            install -m 0755 "$dir/gemini-hands" "release/$name"
+          done
+          ls -l release
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes='Single-file builds for Linux (x86_64, aarch64) and macOS (Apple Silicon). chmod +x the file and put it on PATH. Python and uv are not required. Linux x86_64 is built on Ubuntu 22.04; Linux aarch64 on Ubuntu 24.04. The macOS binary is unsigned.'
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "$tag" --notes "$notes"
+          fi
+          gh release upload "$tag" release/* --clobber
