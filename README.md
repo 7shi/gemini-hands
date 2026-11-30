@@ -60,13 +60,19 @@ Download one file from [GitHub Releases](https://github.com/luckfu/gemini-hands/
 | macOS Apple Silicon | `gemini-hands-macos-arm64` |
 
 ```bash
-curl -L -o gemini-hands https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-linux-x86_64
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) asset=gemini-hands-linux-x86_64 ;;
+  Linux-aarch64) asset=gemini-hands-linux-aarch64 ;;
+  Darwin-arm64) asset=gemini-hands-macos-arm64 ;;
+  *) echo "No release binary for $(uname -s) $(uname -m)." >&2; exit 1 ;;
+esac
+curl -fL -o gemini-hands "https://github.com/luckfu/gemini-hands/releases/latest/download/${asset}"
 chmod +x gemini-hands
 sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-Pick the file that matches this machine. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
+The command picks the file for this machine. On this aarch64 host it downloads `gemini-hands-linux-aarch64`. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
 
 From a checkout:
 

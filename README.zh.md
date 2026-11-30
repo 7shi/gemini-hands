@@ -60,13 +60,19 @@
 | macOS Apple Silicon | `gemini-hands-macos-arm64` |
 
 ```bash
-curl -L -o gemini-hands https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-linux-x86_64
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) asset=gemini-hands-linux-x86_64 ;;
+  Linux-aarch64) asset=gemini-hands-linux-aarch64 ;;
+  Darwin-arm64) asset=gemini-hands-macos-arm64 ;;
+  *) echo "没有适合 $(uname -s) $(uname -m) 的发布文件。" >&2; exit 1 ;;
+esac
+curl -fL -o gemini-hands "https://github.com/luckfu/gemini-hands/releases/latest/download/${asset}"
 chmod +x gemini-hands
 sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-选和这台机器对应的那一个。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
+命令会按本机选文件。这台 aarch64 下载的是 `gemini-hands-linux-aarch64`。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
 
 从源码跑：
 
