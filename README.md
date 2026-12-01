@@ -13,6 +13,10 @@
   The server runs on your computer. Gemini reads files, searches code, and runs commands through it.
 </p>
 
+<p align="center">
+  <img src="docs/gemini-hands-demo-en.gif" alt="Gemini Hands: start the local server, connect MCP in Gemini, and operate local files from the web" width="800" />
+</p>
+
 <p align="center"><img src="docs/architecture.svg" alt="Gemini on the web reaches this computer over HTTPS. Gemini Hands listens locally and works with files and commands."></p>
 
 - Listens on a local port. Gemini on the web arrives through **Tailscale Funnel**, a **Cloudflare** tunnel, or your own HTTPS reverse proxy
