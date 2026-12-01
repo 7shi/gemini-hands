@@ -13,6 +13,10 @@
   服务跑在你电脑上，让 Gemini 能读文件、搜代码、跑命令。
 </p>
 
+<p align="center">
+  <img src="docs/gemini-hands-demo.gif" alt="Gemini Hands：启动本地服务，在 Gemini 中关联 MCP，并用网页操作本地文件" width="800" />
+</p>
+
 <p align="center"><img src="docs/architecture.svg" alt="网页版 Gemini 经 HTTPS 连到这台电脑。Gemini Hands 在本机监听，并操作文件和命令。"></p>
 
 - 只监听本机端口。网页版 Gemini 经 **Tailscale Funnel**、**Cloudflare** 隧道或你自己的 HTTPS 反代进来
