@@ -94,7 +94,7 @@ uv run gemini-hands serve
 
 `native/` 是同一套应用的 Go 构建，交叉编译成单个文件，覆盖 Windows 和 Intel Mac。Linux 二进制静态链接，不依赖系统 glibc。它包含 stdio、`serve`（本机、Tailscale Funnel、Cloudflare 临时隧道、已有公网 HTTPS）、OAuth 和批准页、审计页、图标，以及文件、搜索、命令工具。
 
-和 Python 进程相比有两处差别：配置界面是同样字段和校验的终端问答，不是 Textual 控件；Code Mode 在这个二进制自己的隔离进程里运行，不是 CPython。只用 `await tools.*`、`json`、赋值、分支、循环和 `return` 的片段可以跑。列表推导、`try` 和 f-string 不行。
+配置界面按 Python Textual 的布局：语言、别人怎么连、监听端口、工作目录、远程模式才出现的 HTTPS 地址、实时预览，以及保存并启动 / 只保存 / 取消（或返回）。Code Mode 在这个二进制自己的隔离进程里运行，不是 CPython，因此发布构建可以保持 `CGO_ENABLED=0`。片段可以使用 worker 允许的内置函数、推导式、`for`、`try`、f-string、`def` 和 `await tools.*`。`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝。`re` 用的是 Go 的 RE2，不支持反向引用和环视这类只有 Python 才有的写法。
 
 | 机器 | 文件 |
 |---|---|
@@ -350,7 +350,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。远程模式下必须由主人在 `/web` 审计页点击「批准一次」后再带 `Confirm: true` 重试；本机 / stdio 模式在对话确认后带 `Confirm: true` 重试。
 
-**Code Mode。** 一次改很多文件用 `execute`，在独立子进程的受限 async Python 环境里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。
+**Code Mode。** 一次改很多文件用 `execute`，在独立 worker 里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。Go worker 接受同一组安全内置函数，以及推导式、`for`、`try` 和 f-string。它不是完整的 CPython：`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝，`re` 是 RE2。
 
 **OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。主人密码只用于授权页。
 

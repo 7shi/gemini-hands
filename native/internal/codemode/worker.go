@@ -38,7 +38,7 @@ func RunWorker() {
 	}()
 	var mu sync.Mutex
 	var next int64
-	result, err := Exec(code, func(name string, args map[string]any) (map[string]any, error) {
+	result, err := ExecLogged(code, func(name string, args map[string]any) (map[string]any, error) {
 		mu.Lock()
 		next++
 		id := next
@@ -58,6 +58,8 @@ func RunWorker() {
 		case <-time.After(30 * time.Second):
 			return nil, fmt.Errorf("tool call timed out")
 		}
+	}, func(line string) {
+		send(map[string]any{"type": "log", "line": line})
 	})
 	if err != nil {
 		send(map[string]any{"type": "error", "error": err.Error()})

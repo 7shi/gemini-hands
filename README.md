@@ -94,7 +94,7 @@ Commands below are written as `uv run gemini-hands`. With the release binary, dr
 
 `native/` is a Go build of the same app. It cross-compiles to a single file, including Windows and Intel Macs. Linux binaries are statically linked and do not need the system glibc. It covers stdio, `serve` (local, Tailscale Funnel, Cloudflare quick tunnel, and public HTTPS), OAuth and the approval page, the audit page, icons, and the file, search, and command tools.
 
-Two limits versus the Python process: the setup screen is a terminal questionnaire with the same fields and checks, and Code Mode runs inside this binary's worker process rather than CPython. Snippets that only `await tools.*`, use `json`, assign, branch, loop, and `return` work. Comprehensions, `try`, and f-strings do not.
+The setup screen follows the Python Textual layout: language, how others reach this machine, listen port, workspace, the HTTPS field on remote modes, a live preview, and Save and start / Save only / Cancel (or Back). Code Mode runs in this binary's worker rather than CPython, so the release builds stay `CGO_ENABLED=0`. Snippets can use the worker's safe builtins, comprehensions, `for`, `try`, f-strings, `def`, and `await tools.*`. `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected. `re` is Go's RE2 engine, so Python-only patterns such as backreferences and look-around are not available.
 
 | Machine | File |
 |---|---|
@@ -351,7 +351,7 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 **Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. In remote mode, the owner must click **Approve once** on `/web` before retrying with `Confirm: true`; in local / stdio mode, retry with `Confirm: true` after chat confirmation.
 
-**Code Mode.** Use `execute` to touch many files from one isolated async Python subprocess calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked.
+**Code Mode.** Use `execute` to touch many files from one isolated worker calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked. The Go worker accepts the same safe builtins, comprehensions, `for`, `try`, and f-strings. It is not a full CPython: `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected, and `re` is RE2.
 
 **OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The owner password is only for the approve page.
 

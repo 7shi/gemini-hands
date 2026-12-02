@@ -1,6 +1,8 @@
 package setup
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -9,6 +11,71 @@ import (
 	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/i18n"
 )
+
+// Modes is the connection order used by the setup screen.
+var Modes = []string{"local", "tailscale", "cloudflare", "public"}
+
+// ModeLabels returns (mode, label) pairs in screen order.
+func ModeLabels(language string) [][2]string {
+	out := make([][2]string, len(Modes))
+	for i, mode := range Modes {
+		out[i] = [2]string{mode, i18n.TLang(language, "mode."+mode, nil)}
+	}
+	return out
+}
+
+// URLLabel is the HTTPS field caption for a remote mode.
+func URLLabel(mode, language string) string {
+	return i18n.TLang(language, "url."+mode, nil)
+}
+
+// URLPlaceholder is the HTTPS field hint for a remote mode.
+func URLPlaceholder(mode, language string) string {
+	return i18n.TLang(language, "placeholder."+mode, nil)
+}
+
+// ModeGuide is the paragraph under the form for the selected connection.
+func ModeGuide(connect string, port int, language string) string {
+	listen := fmt.Sprintf("127.0.0.1:%d", port)
+	switch connect {
+	case "local":
+		return i18n.TLang(language, "guide.local", map[string]any{"port": port})
+	case "tailscale":
+		missing := ""
+		if _, err := exec.LookPath("tailscale"); err != nil {
+			missing = i18n.TLang(language, "guide.missing_tailscale", nil)
+		}
+		return i18n.TLang(language, "guide.tailscale", map[string]any{"missing": missing, "port": port, "listen": listen})
+	case "cloudflare":
+		missing := ""
+		if _, err := exec.LookPath("cloudflared"); err != nil {
+			missing = i18n.TLang(language, "guide.missing_cloudflared", nil)
+		}
+		return i18n.TLang(language, "guide.cloudflare", map[string]any{"missing": missing, "listen": listen})
+	default:
+		return i18n.TLang(language, "guide.public", map[string]any{"port": port})
+	}
+}
+
+// DefaultPortText is the listen-port field's initial value.
+func DefaultPortText(cfg *config.Config) string {
+	if cfg == nil || cfg.ListenPort == 0 {
+		return strconv.Itoa(config.DefaultPort)
+	}
+	return strconv.Itoa(cfg.ListenPort)
+}
+
+// DefaultWorkspaceText is the workspace field's initial value.
+func DefaultWorkspaceText(cfg *config.Config) string {
+	if cfg != nil && strings.TrimSpace(cfg.Workspace) != "" {
+		return cfg.Workspace
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "~"
+	}
+	return home
+}
 
 // Result is what the setup UI returns.
 type Result struct {

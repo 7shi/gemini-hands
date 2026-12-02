@@ -33,6 +33,20 @@ func TestExecJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPrintSendsALogLine(t *testing.T) {
+	var lines []string
+	got, err := ExecLogged("print('hi', 1)\nreturn 2\n", func(string, map[string]any) (map[string]any, error) {
+		t.Fatal("no tool call expected")
+		return nil, nil
+	}, func(line string) { lines = append(lines, line) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 2 || len(lines) != 1 || lines[0] != "hi 1" {
+		t.Fatalf("got %#v logs %#v", got, lines)
+	}
+}
+
 func TestExecAwaitsTools(t *testing.T) {
 	got, err := Exec("found = await tools.read_file({'Path': '/tmp/a'})\nreturn found['text']\n", func(name string, args map[string]any) (map[string]any, error) {
 		if name != "read_file" || args["Path"] != "/tmp/a" {
