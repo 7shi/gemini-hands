@@ -29,6 +29,7 @@
 
 - [Requirements](#requirements)
 - [Install](#install)
+- [Native Go preview](#native-go-preview)
 - [Five-minute start](#five-minute-start)
 - [Connect Gemini on the web](#connect-gemini-on-the-web)
 - [Four connection modes](#four-connection-modes)
@@ -76,7 +77,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-The command picks the file for this machine. On this aarch64 host it downloads `gemini-hands-linux-aarch64`. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
+The command picks the file for this machine. On this aarch64 host it downloads `gemini-hands-linux-aarch64`. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs and Windows are not in this Python matrix; the [native Go preview](#native-go-preview) builds those, or use a checkout.
 
 From a checkout:
 
@@ -88,6 +89,32 @@ uv run gemini-hands serve
 ```
 
 Commands below are written as `uv run gemini-hands`. With the release binary, drop the `uv run` prefix.
+
+## Native Go preview
+
+`native/` is a Go build of the same app. It cross-compiles to a single file, including Windows and Intel Macs. Linux binaries are statically linked and do not need the system glibc. It covers stdio, `serve` (local, Tailscale Funnel, Cloudflare quick tunnel, and public HTTPS), OAuth and the approval page, the audit page, icons, and the file, search, and command tools.
+
+The setup screen follows the Python Textual layout: language, how others reach this machine, listen port, workspace, the HTTPS field on remote modes, a live preview, and Save and start / Save only / Cancel (or Back). Code Mode runs in this binary's worker rather than CPython, so the release builds stay `CGO_ENABLED=0`. Snippets can use the worker's safe builtins, comprehensions, `for`, `try`, f-strings, `def`, and `await tools.*`. `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected. `re` is Go's RE2 engine, so Python-only patterns such as backreferences and look-around are not available.
+
+| Machine | File |
+|---|---|
+| Linux x86_64 | `gemini-hands-go-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-go-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-go-macos-arm64` |
+| macOS Intel | `gemini-hands-go-macos-amd64` |
+| Windows x86_64 | `gemini-hands-go-windows-x86_64.exe` |
+
+Every pull request and push to `main` uploads those files as artifacts on the [Native binaries](https://github.com/luckfu/gemini-hands/actions/workflows/native.yml) workflow. A `v*` tag attaches the same files to the GitHub Release, next to the Python executables. The names do not overlap. Until a tag exists, download the artifacts from a workflow run; `releases/latest` will 404 for the `gemini-hands-go-*` names.
+
+```bash
+# Linux x86_64. Pick the matching name from the table on another machine.
+curl -fL -o gemini-hands-go "https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-go-linux-x86_64"
+chmod +x gemini-hands-go
+./gemini-hands-go stdio
+./gemini-hands-go serve --workspace "$PWD" --port 7676
+```
+
+`gemini-hands` with no arguments opens setup when the terminal is interactive. `serve` follows `~/.gemini-hands/config.json`, including Funnel and trycloudflare when those modes are selected. macOS binaries are unsigned; if Gatekeeper blocks one, run `xattr -d com.apple.quarantine` on the file. On Windows, `run_command` uses `cmd.exe /C`.
 
 ## Five-minute start
 
@@ -324,7 +351,7 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 **Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. In remote mode, the owner must click **Approve once** on `/web` before retrying with `Confirm: true`; in local / stdio mode, retry with `Confirm: true` after chat confirmation.
 
-**Code Mode.** Use `execute` to touch many files from one isolated async Python subprocess calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked.
+**Code Mode.** Use `execute` to touch many files from one isolated worker calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked. The Go worker accepts the same safe builtins, comprehensions, `for`, `try`, and f-strings. It is not a full CPython: `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected, and `re` is RE2.
 
 **OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The owner password is only for the approve page.
 
@@ -389,9 +416,10 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 ```bash
 uv sync
 uv run python -m unittest discover -s tests
+cd native && go test ./...
 ```
 
-Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual.
+Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual. The native module is `native/`, entry `native/cmd/gemini-hands`.
 
 ## License
 

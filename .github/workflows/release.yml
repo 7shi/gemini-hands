@@ -1,3 +1,5 @@
+# PyInstaller binaries. The Go native matrix is native.yml. A v* tag
+# attaches gemini-hands-go-* next to these files; the names do not overlap.
 name: Release binaries
 
 on:

@@ -29,6 +29,7 @@
 
 - [要求](#要求)
 - [安装](#安装)
+- [Go 原生预览](#go-原生预览)
 - [五分钟上手](#五分钟上手)
 - [接到网页版 Gemini](#接到网页版-gemini)
 - [四种接法](#四种接法)
@@ -76,7 +77,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-命令会按本机选文件。这台 aarch64 下载的是 `gemini-hands-linux-aarch64`。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
+命令会按本机选文件。这台 aarch64 下载的是 `gemini-hands-linux-aarch64`。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 和 Windows 不在这个 Python 矩阵里；[Go 原生预览](#go-原生预览) 会构建它们，也可以用源码安装。
 
 从源码跑：
 
@@ -88,6 +89,31 @@ uv run gemini-hands serve
 ```
 
 下文命令写成 `uv run gemini-hands`。用发布页的二进制时，去掉前面的 `uv run`。
+
+## Go 原生预览
+
+`native/` 是同一套应用的 Go 构建，交叉编译成单个文件，覆盖 Windows 和 Intel Mac。Linux 二进制静态链接，不依赖系统 glibc。它包含 stdio、`serve`（本机、Tailscale Funnel、Cloudflare 临时隧道、已有公网 HTTPS）、OAuth 和批准页、审计页、图标，以及文件、搜索、命令工具。
+
+配置界面按 Python Textual 的布局：语言、别人怎么连、监听端口、工作目录、远程模式才出现的 HTTPS 地址、实时预览，以及保存并启动 / 只保存 / 取消（或返回）。Code Mode 在这个二进制自己的隔离进程里运行，不是 CPython，因此发布构建可以保持 `CGO_ENABLED=0`。片段可以使用 worker 允许的内置函数、推导式、`for`、`try`、f-string、`def` 和 `await tools.*`。`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝。`re` 用的是 Go 的 RE2，不支持反向引用和环视这类只有 Python 才有的写法。
+
+| 机器 | 文件 |
+|---|---|
+| Linux x86_64 | `gemini-hands-go-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-go-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-go-macos-arm64` |
+| macOS Intel | `gemini-hands-go-macos-amd64` |
+| Windows x86_64 | `gemini-hands-go-windows-x86_64.exe` |
+
+每个 pull request 和 `main` 上的推送都会在 [Native binaries](https://github.com/luckfu/gemini-hands/actions/workflows/native.yml) 工作流里上传这些文件。推送 `v*` 标签时，同一批文件会挂到 GitHub Release 上，和 Python 可执行文件放在一起，文件名不重叠。还没有标签时，从工作流运行的产物下载；`releases/latest` 上还没有 `gemini-hands-go-*` 时链接会 404。
+
+```bash
+curl -fL -o gemini-hands-go "https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-go-linux-x86_64"
+chmod +x gemini-hands-go
+./gemini-hands-go stdio
+./gemini-hands-go serve --workspace "$PWD" --port 7676
+```
+
+没有参数时，交互终端会进入配置。`serve` 读取 `~/.gemini-hands/config.json`，Tailscale 和 Cloudflare 模式会按配置开隧道。macOS 二进制没有签名；被 Gatekeeper 拦住时，对文件执行 `xattr -d com.apple.quarantine`。Windows 上 `run_command` 使用 `cmd.exe /C`。
 
 ## 五分钟上手
 
@@ -324,7 +350,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。远程模式下必须由主人在 `/web` 审计页点击「批准一次」后再带 `Confirm: true` 重试；本机 / stdio 模式在对话确认后带 `Confirm: true` 重试。
 
-**Code Mode。** 一次改很多文件用 `execute`，在独立子进程的受限 async Python 环境里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。
+**Code Mode。** 一次改很多文件用 `execute`，在独立 worker 里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。Go worker 接受同一组安全内置函数，以及推导式、`for`、`try` 和 f-string。它不是完整的 CPython：`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝，`re` 是 RE2。
 
 **OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。主人密码只用于授权页。
 
@@ -389,9 +415,10 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 ```bash
 uv sync
 uv run python -m unittest discover -s tests
+cd native && go test ./...
 ```
 
-包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。
+包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。Go 模块在 `native/`，入口 `native/cmd/gemini-hands`。
 
 ## 许可证
 
