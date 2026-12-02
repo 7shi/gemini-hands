@@ -52,7 +52,7 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
-        instructions=instructions(runtime.workspace_root()),
+        instructions=instructions(runtime.workspace_root(), runtime),
         icons=server_icons(endpoint.public_base_url),
         auth_server_provider=provider,
         auth=auth,
@@ -139,7 +139,7 @@ def build_stdio_server(hold_ms: int, workspace: str | None = None) -> tuple[MCPS
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
-        instructions=instructions(runtime.workspace_root()),
+        instructions=instructions(runtime.workspace_root(), runtime),
         icons=server_icons(None),
     )
     mount_tools(server, runtime)

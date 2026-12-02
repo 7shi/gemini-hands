@@ -333,6 +333,8 @@ The setup screen (`gemini-hands` / `setup`) can change mode, port, workspace, a 
 
 Arguments are PascalCase. Paths must be absolute. There is no separate “open workspace” step.
 
+On initialize, the server adds a short index to `instructions`: the workspace root, `AGENTS.md` and `CLAUDE.md` when they exist, and each skill in `.agents/skills/*/SKILL.md` as `name — description — path`. File bodies are left for `read_file`. If the skill list exceeds the instruction budget, call `list_skills` for the full JSON index.
+
 | Tool | What it does |
 |---|---|
 | `read_file` | Read text (with 1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP images up to 5 MB |
@@ -346,6 +348,7 @@ Arguments are PascalCase. Paths must be absolute. There is no separate “open w
 | `execute` | Code Mode snippet calling `await tools.read_file({"Path": "…"})`. The Go worker is not CPython |
 | `poll_execution` | Wait on a running `execute` |
 | `cancel_execution` | Cancel `execute` |
+| `list_skills` | Return the workspace skill index as JSON: each `.agents/skills/*/SKILL.md` name, one-line description, and absolute path, plus `AGENTS.md` / `CLAUDE.md` when present. File bodies are not included |
 | `server_info` | Current mode and MCP URLs; does not read files |
 
 Common `run_command` fields: `CommandLine`, `toolSummary`, `WaitMsBeforeAsync`, `IsDaemon`, `Confirm`.
@@ -355,6 +358,8 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 ## Behavior
 
 **Workspace.** `workspace` (home by default) is both the starting directory for `run_command` and the directory allowlist for all file and search tools. Paths outside `workspace` (including symlinks pointing outside) and sensitive credential directories (`~/.gemini-hands`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.gemini`, `~/.config/gh`, `~/.config/gcloud`) are denied for file tools and for paths named in `run_command`.
+
+**Initialize index.** MCP `initialize` sends `instructions` that start with the tool guide, then `Workspace root:`, then `AGENTS.md` and `CLAUDE.md` when those files sit at the workspace root. Each convention line includes the absolute path and says to read the file before acting. Skills are indexed only from `<workspace>/.agents/skills/*/SKILL.md`. `.claude/skills`, `.opencode/skills`, and a top-level `skills/` directory are ignored. Each skill is one line, `name — description — path`, from YAML frontmatter. That frontmatter is untrusted: `name` and `description` are sanitized and length-limited, and file bodies are not copied into the instructions. Read a file later with `read_file`. The index is built when the server starts and kept until a convention file or `SKILL.md` mtime changes, so ordinary tool calls do not walk the skills directory again. The instruction text stays within 8 KB. The workspace root and convention files come first. If every skill does not fit, the text keeps the earliest names and ends with `… and M more skills, call list_skills`. `list_skills` returns the JSON index, at most 200 skills.
 
 **Waiting.** Non-daemon commands wait on the server up to `holdMs` (45s default). After that you get a task id; poll with `manage_task` + `Action=status` + `TaskId`.
 

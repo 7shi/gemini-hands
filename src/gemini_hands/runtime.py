@@ -92,6 +92,8 @@ class Runtime:
         self.approvals: dict[str, Approval] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self._capability = None
+        self._cap_lock = threading.Lock()
 
     def session(self, session_id: str) -> Session:
         now = time.monotonic()
@@ -106,6 +108,22 @@ class Runtime:
 
     def workspace_root(self) -> Path:
         return _canonical(self.workspace.expanduser())
+
+    def capability_index(self):
+        """Return the cached skill and convention index, rebuilding when files change.
+
+        Ordinary tool calls must not use this. ``instructions`` reads it once at
+        startup, and ``list_skills`` reads it again. A matching mtime stamp skips
+        the frontmatter parse.
+        """
+        from gemini_hands.skills import scan, stamp
+
+        with self._cap_lock:
+            root = self.workspace_root()
+            current = stamp(root, self.ensure_allowed_path)
+            if self._capability is None or self._capability.stamp != current:
+                self._capability = scan(root, self.ensure_allowed_path)
+            return self._capability
 
     def is_path_allowed(self, path: Path) -> bool:
         try:

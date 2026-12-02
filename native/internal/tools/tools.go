@@ -13,6 +13,7 @@ import (
 	"github.com/luckfu/gemini-hands/native/internal/files"
 	"github.com/luckfu/gemini-hands/native/internal/runtime"
 	"github.com/luckfu/gemini-hands/native/internal/search"
+	"github.com/luckfu/gemini-hands/native/internal/skills"
 	"github.com/luckfu/gemini-hands/native/internal/toolerr"
 )
 
@@ -31,9 +32,10 @@ A path written by one Gemini session is claimed. Another session cannot write th
 Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.
 `
 
-// Instructions is the initialize text: the tool guide plus the canonical workspace root.
+// Instructions is the initialize text: the tool guide, the workspace root, then
+// any AGENTS.md / CLAUDE.md lines and the .agents/skills index.
 func Instructions(root string) string {
-	return guide + "Workspace root: " + root + "\n"
+	return skills.Render(guide, root, skills.Load(root))
 }
 
 // Result is the text (and optional image) a tool returns.
@@ -222,6 +224,17 @@ func Mount(server *mcp.Server, rt *runtime.Runtime, serverInfo func() string) {
 			skip = *in.TaskID
 		}
 		return textResult(rt, sessionID(req), skip, text), nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_skills",
+		Description: "Return the workspace skill and convention index as JSON (name, description, and absolute path). Does not include file bodies.",
+		InputSchema: schema(nil),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, any, error) {
+		text, err := skills.Load(rt.Root()).JSON()
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(rt, sessionID(req), "", text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "server_info",
