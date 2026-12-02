@@ -14,6 +14,7 @@ from pydantic import Field
 from gemini_hands import code_mode, commands, files, search
 from gemini_hands.runtime import Runtime, Session
 from gemini_hands.schema_clean import clean_gemini_schema
+from gemini_hands.skills import render_instructions
 
 INSTRUCTIONS = """\
 These tools run on the owner's computer. Pass absolute paths inside the configured workspace directory; file and search tools are confined to that workspace and deny sensitive credential paths. run_command starts in the configured workspace.
@@ -32,21 +33,25 @@ Destructive commands are refused until the owner approves (on the audit page in 
 """
 
 
-def instructions(workspace: Path) -> str:
-    """Return initialize instructions: the static guide plus the workspace root.
+def instructions(workspace: Path, runtime: Runtime | None = None) -> str:
+    """Return initialize instructions for this workspace.
 
-    ``workspace`` must be ``Runtime.workspace_root()`` so the path is the same
-    directory the file tools allow.
+    The text keeps the static tool guide, then ``Workspace root:`` from
+    ``Runtime.workspace_root()``. ``AGENTS.md`` and ``CLAUDE.md`` follow when
+    they exist. Skills under ``.agents/skills/*/SKILL.md`` come last, trimmed
+    to the instruction budget. Pass the live ``runtime`` so ``list_skills``
+    reuses the same cached index.
 
-    The absolute path is included for local, stdio, and public-tunnel modes
-    (Tailscale, Cloudflare, and ``public``). Remote ``initialize`` runs only
-    after the owner password approves OAuth, and ``server_info`` already
-    returns this path to that client. The model needs the path to pass
-    absolute paths on the first turn. ``/healthz`` still omits ``workspace``
-    when ``connect`` is not local, so an unauthenticated request does not
-    receive it.
+    The absolute workspace path is included for local, stdio, and public-tunnel
+    modes (Tailscale, Cloudflare, and ``public``). Remote ``initialize`` runs
+    only after the owner password approves OAuth, and ``server_info`` already
+    returns this path to that client. The model needs the path to pass absolute
+    paths on the first turn. ``/healthz`` still omits ``workspace`` when
+    ``connect`` is not local, so an unauthenticated request does not receive it.
     """
-    return f"{INSTRUCTIONS}Workspace root: {workspace}\n"
+    if runtime is None:
+        runtime = Runtime(1, workspace)
+    return render_instructions(INSTRUCTIONS, workspace, runtime.capability_index())
 
 
 def mount_tools(server: MCPServer, runtime: Runtime) -> None:
@@ -191,6 +196,13 @@ def mount_tools(server: MCPServer, runtime: Runtime) -> None:
         ctx: Context,
     ) -> str:
         return await _call(runtime, ctx, "cancel_execution", {"execution_id": execution_id})
+
+    @server.tool(
+        name="list_skills",
+        description="Return the workspace skill and convention index as JSON (name, description, and absolute path). Does not include file bodies.",
+    )
+    async def list_skills() -> str:
+        return runtime.capability_index().to_json()
 
     for tool in server._tool_manager.list_tools():
         tool.parameters = clean_gemini_schema(tool.parameters)

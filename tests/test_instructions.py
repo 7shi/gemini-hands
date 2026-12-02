@@ -16,12 +16,16 @@ from gemini_hands.tools import INSTRUCTIONS, instructions
 
 class InstructionTests(unittest.TestCase):
     def test_helper_keeps_the_static_guide_and_appends_the_root(self) -> None:
-        root = Path("/tmp/gemini-hands-workspace")
-        text = instructions(root)
-        self.assertTrue(text.startswith(INSTRUCTIONS))
-        self.assertIn("configured workspace directory", INSTRUCTIONS)
-        self.assertTrue(text.endswith(f"Workspace root: {root}\n"))
-        self.assertEqual(text.count("Workspace root:"), 1)
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace).resolve()
+            text = instructions(root)
+            self.assertTrue(text.startswith(INSTRUCTIONS))
+            self.assertIn("configured workspace directory", INSTRUCTIONS)
+            self.assertTrue(text.endswith(f"Workspace root: {root}\n"))
+            self.assertEqual(text.count("Workspace root:"), 1)
+            self.assertNotIn("project convention", text)
+            self.assertNotIn("Skills:", text)
+            self.assertNotIn("list_skills", text)
 
     def test_http_initialize_instructions_include_the_workspace_for_every_mode(self) -> None:
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as workspace:

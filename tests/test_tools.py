@@ -149,7 +149,7 @@ class FileToolTests(unittest.TestCase):
             self.assertNotIn("additionalProperties", blob)
             self.assertNotIn("$defs", blob)
             self.assertNotIn("$schema", blob)
-        self.assertTrue({"read_file", "run_command", "grep_search", "execute"} <= names)
+        self.assertTrue({"read_file", "run_command", "grep_search", "execute", "list_skills"} <= names)
 
     def test_read_file_truncates_utf8_on_character_boundary(self) -> None:
         path = self.root / "cjk.txt"

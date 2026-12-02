@@ -62,7 +62,58 @@ func TestHealthzAndInstructions(t *testing.T) {
 		t.Fatal(instructions)
 	}
 	if !strings.HasSuffix(instructions, "Workspace root: "+rt.Root()+"\n") {
-		t.Fatal("workspace root should close the instructions")
+		t.Fatal("workspace root should close the instructions when no index files exist")
+	}
+	if strings.Contains(instructions, "Skills:") || strings.Contains(instructions, "project convention") {
+		t.Fatal("empty workspace should not invent an index")
+	}
+}
+
+func TestInitializeIndexAndListSkills(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".agents", "skills", "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("# agents\nBODY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skill := "---\nname: demo\ndescription: Demo skill\n---\nBODY\n"
+	if err := os.WriteFile(filepath.Join(root, ".agents", "skills", "demo", "SKILL.md"), []byte(skill), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := runtime.New(1000, root)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	mcpServer := New(rt, true, "", 0)
+	go func() { _ = mcpServer.Run(ctx, serverTransport) }()
+	client := mcp.NewClient(&mcp.Implementation{Name: "skills", Version: "0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	instructions := ""
+	if session.InitializeResult() != nil {
+		instructions = session.InitializeResult().Instructions
+	}
+	if !strings.Contains(instructions, "Workspace root: "+rt.Root()) || !strings.Contains(instructions, "AGENTS.md:") || !strings.Contains(instructions, "demo — Demo skill —") {
+		t.Fatalf("instructions: %s", instructions)
+	}
+	if strings.Contains(instructions, "BODY") {
+		t.Fatalf("body leaked: %s", instructions)
+	}
+	listed, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_skills"})
+	if err != nil || listed.IsError {
+		t.Fatalf("list_skills: %+v %v", listed, err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(textOf(listed)), &payload); err != nil {
+		t.Fatal(textOf(listed), err)
+	}
+	skills, _ := payload["skills"].([]any)
+	if len(skills) != 1 {
+		t.Fatalf("skills %#v", payload)
 	}
 }
 
@@ -103,7 +154,7 @@ func TestMCPReadAndWrite(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"read_file", "write_file", "edit_file", "list_dir", "grep_search", "find_by_name", "run_command", "manage_task", "server_info"} {
+	for _, name := range []string{"read_file", "write_file", "edit_file", "list_dir", "grep_search", "find_by_name", "run_command", "manage_task", "list_skills", "server_info"} {
 		if !names[name] {
 			t.Fatalf("missing tool %s", name)
 		}
