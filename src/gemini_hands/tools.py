@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.mcpserver.context import Context
@@ -29,6 +30,23 @@ A path written by one Gemini session is claimed. Another session cannot write th
 
 Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.
 """
+
+
+def instructions(workspace: Path) -> str:
+    """Return initialize instructions: the static guide plus the workspace root.
+
+    ``workspace`` must be ``Runtime.workspace_root()`` so the path is the same
+    directory the file tools allow.
+
+    The absolute path is included for local, stdio, and public-tunnel modes
+    (Tailscale, Cloudflare, and ``public``). Remote ``initialize`` runs only
+    after the owner password approves OAuth, and ``server_info`` already
+    returns this path to that client. The model needs the path to pass
+    absolute paths on the first turn. ``/healthz`` still omits ``workspace``
+    when ``connect`` is not local, so an unauthenticated request does not
+    receive it.
+    """
+    return f"{INSTRUCTIONS}Workspace root: {workspace}\n"
 
 
 def mount_tools(server: MCPServer, runtime: Runtime) -> None:

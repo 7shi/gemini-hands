@@ -15,7 +15,7 @@ from gemini_hands.branding import TITLE, mount_icons, server_icons
 from gemini_hands.config import Config, Endpoint, config_dir, resolve_endpoint
 from gemini_hands.oauth_provider import OwnerOAuthProvider
 from gemini_hands.runtime import Runtime
-from gemini_hands.tools import INSTRUCTIONS, mount_tools
+from gemini_hands.tools import instructions, mount_tools
 from gemini_hands.web import WebGate, mount_approval, mount_web
 
 
@@ -52,7 +52,7 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
-        instructions=INSTRUCTIONS,
+        instructions=instructions(runtime.workspace_root()),
         icons=server_icons(endpoint.public_base_url),
         auth_server_provider=provider,
         auth=auth,
@@ -133,10 +133,15 @@ def serve(config: Config, sock=None) -> None:
         runtime.kill_all()
 
 
-def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
-    """Speak MCP on stdin and stdout. Human logs stay on stderr."""
+def build_stdio_server(hold_ms: int, workspace: str | None = None) -> tuple[MCPServer, Runtime]:
+    """Build the stdio MCP server. Does not start the transport."""
     runtime = Runtime(hold_ms, workspace)
-    server = MCPServer(name="gemini-hands", title=TITLE, instructions=INSTRUCTIONS, icons=server_icons(None))
+    server = MCPServer(
+        name="gemini-hands",
+        title=TITLE,
+        instructions=instructions(runtime.workspace_root()),
+        icons=server_icons(None),
+    )
     mount_tools(server, runtime)
 
     @server.tool(name="server_info", description="Report that this process speaks MCP over stdin and stdout.")
@@ -147,6 +152,12 @@ def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
 
     for tool in server._tool_manager.list_tools():
         tool.parameters = clean_gemini_schema(tool.parameters)
+    return server, runtime
+
+
+def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
+    """Speak MCP on stdin and stdout. Human logs stay on stderr."""
+    server, runtime = build_stdio_server(hold_ms, workspace)
     try:
         server.run(transport="stdio")
     finally:
