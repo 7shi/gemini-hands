@@ -29,6 +29,7 @@
 
 - [要求](#要求)
 - [安装](#安装)
+- [Go 原生预览](#go-原生预览)
 - [五分钟上手](#五分钟上手)
 - [接到网页版 Gemini](#接到网页版-gemini)
 - [四种接法](#四种接法)
@@ -76,7 +77,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-命令会按本机选文件。这台 aarch64 下载的是 `gemini-hands-linux-aarch64`。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 不在构建矩阵里，请用源码安装。
+命令会按本机选文件。这台 aarch64 下载的是 `gemini-hands-linux-aarch64`。Linux 二进制要求 glibc 2.34 或更新（RHEL 9、Ubuntu 22.04 以及更新的系统）。macOS 二进制没有签名；若被 Gatekeeper 拦住，执行 `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`。Intel Mac 和 Windows 不在这个 Python 矩阵里；[Go 原生预览](#go-原生预览) 会构建它们，也可以用源码安装。
 
 从源码跑：
 
@@ -88,6 +89,31 @@ uv run gemini-hands serve
 ```
 
 下文命令写成 `uv run gemini-hands`。用发布页的二进制时，去掉前面的 `uv run`。
+
+## Go 原生预览
+
+`native/` 是 Go 移植，交叉编译成单个文件，覆盖 Windows 和 Intel Mac。Linux 二进制是静态链接的，不依赖系统 glibc。它提供 stdio 和本机 HTTP MCP，以及文件、搜索、命令工具，工作区边界、敏感路径拒绝和破坏性命令检查与 Python 版一致。
+
+终端界面、OAuth、Tailscale、Cloudflare 隧道和 Code Mode 仍在上面的 Python 版里。网页版 Gemini 请继续用 Python 版。
+
+| 机器 | 文件 |
+|---|---|
+| Linux x86_64 | `gemini-hands-go-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-go-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-go-macos-arm64` |
+| macOS Intel | `gemini-hands-go-macos-amd64` |
+| Windows x86_64 | `gemini-hands-go-windows-x86_64.exe` |
+
+每个 pull request 和 `main` 上的推送都会在 [Native binaries](https://github.com/luckfu/gemini-hands/actions/workflows/native.yml) 工作流里上传这些文件。推送 `v*` 标签时，同一批文件会挂到 GitHub Release 上，和 Python 可执行文件放在一起，文件名不重叠。还没有标签时，从工作流运行的产物下载；`releases/latest` 上还没有 `gemini-hands-go-*` 时链接会 404。
+
+```bash
+curl -fL -o gemini-hands-go "https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-go-linux-x86_64"
+chmod +x gemini-hands-go
+./gemini-hands-go stdio
+./gemini-hands-go serve --workspace "$PWD" --port 7676
+```
+
+`serve` 默认只听 `127.0.0.1`，除非传入 `--listen-host`。这个构建没有 OAuth，不要把它暴露到公网。macOS 二进制没有签名；被 Gatekeeper 拦住时，对文件执行 `xattr -d com.apple.quarantine`。Windows 上 `run_command` 使用 `cmd.exe /C`。
 
 ## 五分钟上手
 
@@ -389,9 +415,10 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 ```bash
 uv sync
 uv run python -m unittest discover -s tests
+cd native && go test ./...
 ```
 
-包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。
+包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。Go 模块在 `native/`，入口 `native/cmd/gemini-hands`。
 
 ## 许可证
 

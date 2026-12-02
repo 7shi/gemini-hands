@@ -29,6 +29,7 @@
 
 - [Requirements](#requirements)
 - [Install](#install)
+- [Native Go preview](#native-go-preview)
 - [Five-minute start](#five-minute-start)
 - [Connect Gemini on the web](#connect-gemini-on-the-web)
 - [Four connection modes](#four-connection-modes)
@@ -76,7 +77,7 @@ sudo mv gemini-hands /usr/local/bin/gemini-hands
 gemini-hands serve
 ```
 
-The command picks the file for this machine. On this aarch64 host it downloads `gemini-hands-linux-aarch64`. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs are not in the release matrix; use a checkout there.
+The command picks the file for this machine. On this aarch64 host it downloads `gemini-hands-linux-aarch64`. Linux binaries run on glibc 2.34 or newer (RHEL 9, Ubuntu 22.04, and later). The macOS binary is unsigned; if Gatekeeper blocks it, run `xattr -d com.apple.quarantine "$(command -v gemini-hands)"`. Intel Macs and Windows are not in this Python matrix; the [native Go preview](#native-go-preview) builds those, or use a checkout.
 
 From a checkout:
 
@@ -88,6 +89,32 @@ uv run gemini-hands serve
 ```
 
 Commands below are written as `uv run gemini-hands`. With the release binary, drop the `uv run` prefix.
+
+## Native Go preview
+
+`native/` is a Go port that cross-compiles to a single file, including Windows and Intel Macs. Linux binaries are statically linked and do not need the system glibc. It speaks stdio and local HTTP MCP, and it includes the file, search, and command tools with the same workspace boundary, sensitive-path denials, and destructive-command checks.
+
+The terminal UI, OAuth, Tailscale, Cloudflare tunnels, and Code Mode stay in the Python build above. Use that build for Gemini on the web.
+
+| Machine | File |
+|---|---|
+| Linux x86_64 | `gemini-hands-go-linux-x86_64` |
+| Linux aarch64 | `gemini-hands-go-linux-aarch64` |
+| macOS Apple Silicon | `gemini-hands-go-macos-arm64` |
+| macOS Intel | `gemini-hands-go-macos-amd64` |
+| Windows x86_64 | `gemini-hands-go-windows-x86_64.exe` |
+
+Every pull request and push to `main` uploads those files as artifacts on the [Native binaries](https://github.com/luckfu/gemini-hands/actions/workflows/native.yml) workflow. A `v*` tag attaches the same files to the GitHub Release, next to the Python executables. The names do not overlap. Until a tag exists, download the artifacts from a workflow run; `releases/latest` will 404 for the `gemini-hands-go-*` names.
+
+```bash
+# Linux x86_64. Pick the matching name from the table on another machine.
+curl -fL -o gemini-hands-go "https://github.com/luckfu/gemini-hands/releases/latest/download/gemini-hands-go-linux-x86_64"
+chmod +x gemini-hands-go
+./gemini-hands-go stdio
+./gemini-hands-go serve --workspace "$PWD" --port 7676
+```
+
+`serve` listens on `127.0.0.1` unless you pass `--listen-host`. This build has no OAuth, so do not expose it on a public interface. macOS binaries are unsigned; if Gatekeeper blocks one, run `xattr -d com.apple.quarantine` on the file. On Windows, `run_command` uses `cmd.exe /C`.
 
 ## Five-minute start
 
@@ -389,9 +416,10 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 ```bash
 uv sync
 uv run python -m unittest discover -s tests
+cd native && go test ./...
 ```
 
-Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual.
+Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual. The native module is `native/`, entry `native/cmd/gemini-hands`.
 
 ## License
 
