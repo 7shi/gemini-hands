@@ -16,9 +16,13 @@ type Runtime struct {
 	HoldMs    int
 	Workspace string
 
-	mu       sync.Mutex
-	sessions map[string]*Session
-	locks    map[string]*sync.Mutex
+	mu          sync.Mutex
+	sessions    map[string]*Session
+	locks       map[string]*sync.Mutex
+	requireWeb  bool
+	approvalURL string
+	activity    []Activity
+	approvals   map[string]Approval
 }
 
 // Session is one MCP client. A path it writes is claimed against other sessions.

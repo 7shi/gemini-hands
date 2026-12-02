@@ -55,7 +55,7 @@ func RunCommand(rt *Runtime, session *Session, command string, daemon bool, wait
 	if strings.TrimSpace(command) == "" {
 		return "", toolerr.New("CommandLine is required")
 	}
-	if err := guard.Refuse(command, confirm, rt.Workspace); err != nil {
+	if err := approveCommand(rt, session, command, confirm); err != nil {
 		return "", err
 	}
 	workspace, err := ensureWorkspace(rt.Workspace)
@@ -293,6 +293,43 @@ func waitDone(task *Task, ms int) bool {
 	case <-timer.C:
 		return task.finished()
 	}
+}
+
+func approveCommand(rt *Runtime, session *Session, command string, confirm bool) error {
+	required, where := rt.WebApproval()
+	if !required {
+		return guard.Refuse(command, confirm, rt.Workspace)
+	}
+	reason := guard.DestructiveReason(command, rt.Workspace)
+	if reason == "" {
+		return nil
+	}
+	if confirm && rt.ConsumeApproval(session.ID, command) {
+		return nil
+	}
+	if where == "" {
+		where = "/web"
+	}
+	approval := rt.RequestApproval(session.ID, command, reason)
+	return ApprovalError(reason, approval.ID, where, command)
+}
+
+// KillByID stops a background command from any session. The audit page uses this.
+func KillByID(rt *Runtime, id string) bool {
+	rt.mu.Lock()
+	var task *Task
+	for _, session := range rt.sessions {
+		for _, item := range session.tasks {
+			if item.ID == id {
+				task = item
+			}
+		}
+	}
+	rt.mu.Unlock()
+	if task == nil {
+		return false
+	}
+	return task.kill()
 }
 
 func ensureWorkspace(path string) (string, error) {

@@ -10,10 +10,13 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/luckfu/gemini-hands/native/internal/codemode"
 	"github.com/luckfu/gemini-hands/native/internal/jsontext"
+	"github.com/luckfu/gemini-hands/native/internal/oauth"
 	"github.com/luckfu/gemini-hands/native/internal/runtime"
 	"github.com/luckfu/gemini-hands/native/internal/tools"
 	"github.com/luckfu/gemini-hands/native/internal/version"
+	"github.com/luckfu/gemini-hands/native/internal/web"
 )
 
 // New builds an MCP server for this runtime. stdioInfo selects the stdio server_info shape.
@@ -28,6 +31,7 @@ func New(rt *runtime.Runtime, stdio bool, listenHost string, listenPort int) *mc
 		Version: version.Version,
 	}, &mcp.ServerOptions{Instructions: tools.Instructions(rt.Root())})
 	tools.Mount(server, rt, info)
+	tools.MountCode(server, rt, codemode.NewManager())
 	return server
 }
 
@@ -46,40 +50,99 @@ func httpInfo(rt *runtime.Runtime, host string, port int) string {
 }
 
 // Handler serves /mcp and /healthz. The MCP handler is local and has no OAuth.
+// Options configures the HTTP server. Connect local skips OAuth.
+type Options struct {
+	Connect    string
+	PublicBase string
+	ListenHost string
+	ListenPort int
+	OwnerToken string
+	Workspace  string
+}
+
+// Handler serves a local MCP server. Remote features use HandlerWith.
 func Handler(rt *runtime.Runtime, listenHost string, listenPort int) http.Handler {
-	mcpServer := New(rt, false, listenHost, listenPort)
+	return HandlerWith(rt, Options{Connect: "local", ListenHost: listenHost, ListenPort: listenPort, Workspace: rt.Workspace})
+}
+
+// HandlerWith serves MCP, health, icons, the audit page, and OAuth when the mode is remote.
+func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
+	if opt.Connect == "" {
+		opt.Connect = "local"
+	}
+	if opt.ListenPort == 0 {
+		opt.ListenPort = 7676
+	}
+	base := "http://127.0.0.1:" + fmt.Sprint(opt.ListenPort)
+	if opt.PublicBase != "" {
+		base = strings.TrimRight(opt.PublicBase, "/")
+	}
+	remote := opt.Connect != "local"
+	if remote {
+		rt.SetWebApproval(true, base+"/web")
+	}
+	mcpServer := New(rt, false, opt.ListenHost, opt.ListenPort)
 	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer
 	}, &mcp.StreamableHTTPOptions{JSONResponse: true})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/healthz":
-			writeHealth(w, rt, listenHost, listenPort)
-		case r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/"):
-			r2 := r.Clone(r.Context())
-			r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/mcp")
-			if r2.URL.Path == "" {
-				r2.URL.Path = "/"
-			}
-			r2.URL.RawPath = ""
-			stream.ServeHTTP(w, r2)
-		default:
-			http.NotFound(w, r)
-		}
+	mux := http.NewServeMux()
+	var provider *oauth.Provider
+	if remote {
+		provider = oauth.New(opt.OwnerToken, base, "", []string{base + "/mcp"})
+		provider.Routes(mux, base+"/mcp")
+	}
+	web.NewGate(opt.OwnerToken, rt, remote).Routes(mux)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeHealth(w, rt, opt.Connect, opt.ListenHost, opt.ListenPort)
 	})
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if remote && !bearerOK(r, provider) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+base+`/.well-known/oauth-protected-resource"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		serveMCP(stream, w, r)
+	})
+	mux.HandleFunc("/mcp/", func(w http.ResponseWriter, r *http.Request) {
+		if remote && !bearerOK(r, provider) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		serveMCP(stream, w, r)
+	})
+	return mux
 }
 
-func writeHealth(w http.ResponseWriter, rt *runtime.Runtime, host string, port int) {
-	local := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
-	body := "{" +
-		`"ok":true,` +
-		`"connect":"local",` +
-		`"tools":true,` +
-		`"listen":` + jsontext.Quote(fmt.Sprintf("%s:%d", host, port)) + `,` +
-		`"mcp":[` + jsontext.Quote(local) + `]`
-	// A non-loopback listener has no OAuth. Don't hand the workspace path to
-	// an unauthenticated health check, matching the Python /healthz rule.
-	if loopback(host) {
+func bearerOK(r *http.Request, provider *oauth.Provider) bool {
+	if provider == nil {
+		return true
+	}
+	header := r.Header.Get("Authorization")
+	if !strings.HasPrefix(header, "Bearer ") {
+		return false
+	}
+	return provider.ValidAccess(strings.TrimPrefix(header, "Bearer "))
+}
+
+func serveMCP(stream http.Handler, w http.ResponseWriter, r *http.Request) {
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/mcp")
+	if r2.URL.Path == "" {
+		r2.URL.Path = "/"
+	}
+	r2.URL.RawPath = ""
+	stream.ServeHTTP(w, r2)
+}
+
+func writeHealth(w http.ResponseWriter, rt *runtime.Runtime, connect, host string, port int) {
+	if connect == "" {
+		connect = "local"
+	}
+	body := "{" + `"ok":true,"connect":` + jsontext.Quote(connect) + `,"tools":true`
+	if connect == "local" {
+		local := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
+		body += `,"listen":` + jsontext.Quote(fmt.Sprintf("%s:%d", host, port))
+		body += `,"mcp":[` + jsontext.Quote(local) + `]`
 		body += `,"workspace":` + jsontext.Quote(rt.Workspace)
 	}
 	body += `,"implementation":"go"}`
@@ -87,20 +150,16 @@ func writeHealth(w http.ResponseWriter, rt *runtime.Runtime, host string, port i
 	_, _ = w.Write([]byte(body))
 }
 
-func loopback(host string) bool {
-	switch strings.Trim(strings.TrimSpace(host), "[]") {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
-}
-
 // ListenAndServe runs the local HTTP server until ctx is canceled, then stops commands.
 func ListenAndServe(ctx context.Context, rt *runtime.Runtime, host string, port int) error {
+	return Listen(ctx, rt, Handler(rt, host, port), host, port)
+}
+
+// Listen runs handler until ctx is canceled.
+func Listen(ctx context.Context, rt *runtime.Runtime, handler http.Handler, host string, port int) error {
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", host, port),
-		Handler:           Handler(rt, host, port),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)

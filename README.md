@@ -92,9 +92,9 @@ Commands below are written as `uv run gemini-hands`. With the release binary, dr
 
 ## Native Go preview
 
-`native/` is a Go port that cross-compiles to a single file, including Windows and Intel Macs. Linux binaries are statically linked and do not need the system glibc. It speaks stdio and local HTTP MCP, and it includes the file, search, and command tools with the same workspace boundary, sensitive-path denials, and destructive-command checks.
+`native/` is a Go build of the same app. It cross-compiles to a single file, including Windows and Intel Macs. Linux binaries are statically linked and do not need the system glibc. It covers stdio, `serve` (local, Tailscale Funnel, Cloudflare quick tunnel, and public HTTPS), OAuth and the approval page, the audit page, icons, and the file, search, and command tools.
 
-The terminal UI, OAuth, Tailscale, Cloudflare tunnels, and Code Mode stay in the Python build above. Use that build for Gemini on the web.
+Two limits versus the Python process: the setup screen is a terminal questionnaire with the same fields and checks, and Code Mode runs inside this binary's worker process rather than CPython. Snippets that only `await tools.*`, use `json`, assign, branch, loop, and `return` work. Comprehensions, `try`, and f-strings do not.
 
 | Machine | File |
 |---|---|
@@ -114,7 +114,7 @@ chmod +x gemini-hands-go
 ./gemini-hands-go serve --workspace "$PWD" --port 7676
 ```
 
-`serve` listens on `127.0.0.1` unless you pass `--listen-host`. This build has no OAuth, so do not expose it on a public interface. macOS binaries are unsigned; if Gatekeeper blocks one, run `xattr -d com.apple.quarantine` on the file. On Windows, `run_command` uses `cmd.exe /C`.
+`gemini-hands` with no arguments opens setup when the terminal is interactive. `serve` follows `~/.gemini-hands/config.json`, including Funnel and trycloudflare when those modes are selected. macOS binaries are unsigned; if Gatekeeper blocks one, run `xattr -d com.apple.quarantine` on the file. On Windows, `run_command` uses `cmd.exe /C`.
 
 ## Five-minute start
 

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,9 +15,18 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/luckfu/gemini-hands/native/internal/codemode"
 	"github.com/luckfu/gemini-hands/native/internal/runtime"
 	"github.com/luckfu/gemini-hands/native/internal/tools"
 )
+
+func TestMain(m *testing.M) {
+	if codemode.IsWorker(os.Args[1:]) {
+		codemode.RunWorker()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 func TestHealthzAndInstructions(t *testing.T) {
 	root := t.TempDir()
@@ -39,7 +49,7 @@ func TestHealthzAndInstructions(t *testing.T) {
 		t.Fatalf("workspace %v", body["workspace"])
 	}
 	public := httptest.NewRecorder()
-	Handler(rt, "0.0.0.0", 7676).ServeHTTP(public, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	HandlerWith(rt, Options{Connect: "public", PublicBase: "https://space.example.com", ListenHost: "0.0.0.0", ListenPort: 7676}).ServeHTTP(public, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	var open map[string]any
 	if err := json.Unmarshal(public.Body.Bytes(), &open); err != nil {
 		t.Fatal(err)
@@ -98,8 +108,8 @@ func TestMCPReadAndWrite(t *testing.T) {
 			t.Fatalf("missing tool %s", name)
 		}
 	}
-	if names["execute"] {
-		t.Fatal("code mode should not be registered")
+	if !names["execute"] || !names["poll_execution"] || !names["cancel_execution"] {
+		t.Fatal("code mode tools should be registered")
 	}
 	path := filepath.Join(root, "note.txt")
 	wrote, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -209,6 +219,38 @@ func TestHTTPMCEndpointResponds(t *testing.T) {
 		t.Fatalf("status %d", missing.StatusCode)
 	}
 	_ = os.Stderr
+}
+
+func TestExecuteRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	rt := runtime.New(3000, root)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	mcpServer := New(rt, true, "", 0)
+	go func() { _ = mcpServer.Run(ctx, serverTransport) }()
+	client := mcp.NewClient(&mcp.Implementation{Name: "exec", Version: "0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	path := filepath.Join(root, "from-code.txt")
+	code := "await tools.write_file({'Path': '" + path + "', 'Content': 'from code'})\nfound = await tools.read_file({'Path': '" + path + "'})\nreturn found['text']\n"
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "execute",
+		Arguments: map[string]any{"code": code, "yield_time_ms": 3000},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("execute: %+v %v", res, err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(textOf(res)), &payload); err != nil {
+		t.Fatal(textOf(res), err)
+	}
+	if payload["status"] != "completed" || !strings.Contains(fmt.Sprint(payload["result"]), "from code") {
+		t.Fatalf("payload %#v text %s", payload, textOf(res))
+	}
 }
 
 func textOf(result *mcp.CallToolResult) string {

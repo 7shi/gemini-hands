@@ -92,9 +92,9 @@ uv run gemini-hands serve
 
 ## Go 原生预览
 
-`native/` 是 Go 移植，交叉编译成单个文件，覆盖 Windows 和 Intel Mac。Linux 二进制是静态链接的，不依赖系统 glibc。它提供 stdio 和本机 HTTP MCP，以及文件、搜索、命令工具，工作区边界、敏感路径拒绝和破坏性命令检查与 Python 版一致。
+`native/` 是同一套应用的 Go 构建，交叉编译成单个文件，覆盖 Windows 和 Intel Mac。Linux 二进制静态链接，不依赖系统 glibc。它包含 stdio、`serve`（本机、Tailscale Funnel、Cloudflare 临时隧道、已有公网 HTTPS）、OAuth 和批准页、审计页、图标，以及文件、搜索、命令工具。
 
-终端界面、OAuth、Tailscale、Cloudflare 隧道和 Code Mode 仍在上面的 Python 版里。网页版 Gemini 请继续用 Python 版。
+和 Python 进程相比有两处差别：配置界面是同样字段和校验的终端问答，不是 Textual 控件；Code Mode 在这个二进制自己的隔离进程里运行，不是 CPython。只用 `await tools.*`、`json`、赋值、分支、循环和 `return` 的片段可以跑。列表推导、`try` 和 f-string 不行。
 
 | 机器 | 文件 |
 |---|---|
@@ -113,7 +113,7 @@ chmod +x gemini-hands-go
 ./gemini-hands-go serve --workspace "$PWD" --port 7676
 ```
 
-`serve` 默认只听 `127.0.0.1`，除非传入 `--listen-host`。这个构建没有 OAuth，不要把它暴露到公网。macOS 二进制没有签名；被 Gatekeeper 拦住时，对文件执行 `xattr -d com.apple.quarantine`。Windows 上 `run_command` 使用 `cmd.exe /C`。
+没有参数时，交互终端会进入配置。`serve` 读取 `~/.gemini-hands/config.json`，Tailscale 和 Cloudflare 模式会按配置开隧道。macOS 二进制没有签名；被 Gatekeeper 拦住时，对文件执行 `xattr -d com.apple.quarantine`。Windows 上 `run_command` 使用 `cmd.exe /C`。
 
 ## 五分钟上手
 

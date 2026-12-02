@@ -24,11 +24,11 @@ read_file returns 1-based line numbers for text files and inline image content f
 
 Non-daemon commands wait on the server before returning. If a command comes back with a task id, call manage_task with Action "status" and that TaskId; the server waits again until it finishes or the hold expires.
 
-Code Mode (execute, poll_execution, cancel_execution) is not in this native build. Call the file, search, and command tools directly.
+When a change touches many files, call execute with an async Python body. Example: text = await tools.read_file({"Path": "/abs/path"}); return text. The same shape works for write_file, edit_file, run_command, manage_task, list_dir, grep_search, and find_by_name.
 
 A path written by one Gemini session is claimed. Another session cannot write that path or its children.
 
-Destructive commands are refused until the same call is retried with Confirm true. This native build has no remote audit page.
+Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.
 `
 
 // Instructions is the initialize text: the tool guide plus the canonical workspace root.
