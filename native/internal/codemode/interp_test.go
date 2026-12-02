@@ -1,6 +1,9 @@
 package codemode
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateBlocksImportsAndPrivateNames(t *testing.T) {
 	for _, code := range []string{
@@ -30,6 +33,29 @@ func TestExecJSONRoundTrip(t *testing.T) {
 	obj, ok := got.(map[string]any)
 	if !ok || obj["ok"] != true {
 		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestFStringConversionMatchesCPython310(t *testing.T) {
+	// ubuntu-22.04's python3 is 3.10. It rejects whitespace between a conversion
+	// flag and the closing brace: f'{ "ab" !r }' is "f-string: expecting '}'".
+	// Python 3.12 accepts that form. CI runs the parity test on 3.10.
+	for _, code := range []string{
+		`return f'{ "ab" !r }'`,
+		`return f'{x!r }'`,
+		`return f'{x !r }'`,
+	} {
+		if _, err := execRepr(code); err == nil || !strings.Contains(err.Error(), "f-string: expecting '}'") {
+			t.Fatalf("%q: got %v", code, err)
+		}
+	}
+	got, err := execRepr(`return f'{"ab"!r}'`)
+	if err != nil || got != `"'ab'"` {
+		t.Fatalf("tight conversion: %v %q", err, got)
+	}
+	got, err = execRepr(`return f'{1!=2}'`)
+	if err != nil || got != "'True'" {
+		t.Fatalf("!= inside f-string: %v %q", err, got)
 	}
 }
 

@@ -22,7 +22,7 @@ func TestLanguageMatchesPythonWorker(t *testing.T) {
 		"try:\n    x = int('nope')\nexcept ValueError as err:\n    x = str(err)\nelse:\n    x = 'ok'\nreturn x",
 		"hit = ''\ntry:\n    hit += 't'\nfinally:\n    hit += 'f'\nreturn hit",
 		"return f'n={1 + 2}'",
-		"return f'{ \"ab\" !r }'",
+		"return f'{\"ab\"!r}'",
 		"return f'{{ok}} {2 * 3}'",
 		"return sum(i for i in range(4))",
 		"return sorted([3, 1, 2], reverse=True)",

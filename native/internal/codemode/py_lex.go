@@ -562,41 +562,53 @@ func scanFExpr(body string, i int) (expr, conv, spec string, next int, err error
 			}
 			continue
 		}
-		if depth == 1 && (c == '!' || c == ':') && exprEnd < 0 {
-			exprEnd = i
-			if c == '!' {
-				i++
-				if i < len(body) && (body[i] == 'r' || body[i] == 's' || body[i] == 'a') {
-					conv = string(body[i])
-					i++
-				}
-				if i < len(body) && body[i] == ':' {
-					c = ':'
-				} else {
-					continue
-				}
-			}
-			if c == ':' {
-				i++
-				specStart := i
-				for i < len(body) && depth > 0 {
-					if quote != 0 {
-						i++
-						continue
-					}
-					if body[i] == '{' {
-						depth++
-					} else if body[i] == '}' {
-						depth--
-						if depth == 0 {
-							break
-						}
-					}
-					i++
-				}
-				spec = body[specStart:i]
+		// Python 3.10 ends an f-string expression at '!' or ':' and then requires
+		// the conversion, the format spec, and '}' with no extra whitespace.
+		// ubuntu-22.04's python3 rejects f'{ "ab" !r }' for that reason.
+		// '!=' stays inside the expression.
+		if depth == 1 && c == '!' && exprEnd < 0 {
+			if i+1 < len(body) && body[i+1] == '=' {
+				i += 2
 				continue
 			}
+			exprEnd = i
+			i++
+			if i >= len(body) || (body[i] != 's' && body[i] != 'r' && body[i] != 'a') {
+				return "", "", "", 0, fmt.Errorf("f-string: invalid conversion character: expected 's', 'r', or 'a'")
+			}
+			conv = string(body[i])
+			i++
+			if i < len(body) && body[i] == ':' {
+				c = ':'
+			} else if i < len(body) && body[i] == '}' {
+				continue
+			} else {
+				return "", "", "", 0, fmt.Errorf("f-string: expecting '}'")
+			}
+		}
+		if depth == 1 && c == ':' && (exprEnd < 0 || spec == "") {
+			if exprEnd < 0 {
+				exprEnd = i
+			}
+			i++
+			specStart := i
+			for i < len(body) && depth > 0 {
+				if quote != 0 {
+					i++
+					continue
+				}
+				if body[i] == '{' {
+					depth++
+				} else if body[i] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+				i++
+			}
+			spec = body[specStart:i]
+			continue
 		}
 		i++
 	}
