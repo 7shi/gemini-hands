@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          notes='Native Go builds: Linux (x86_64, aarch64), macOS (Apple Silicon and Intel), and Windows x86_64. These files are named gemini-hands-go-*. Linux binaries are statically linked. The Python workflow attaches the PyInstaller builds (gemini-hands-linux-* and gemini-hands-macos-arm64) to the same tag. chmod +x the Unix files. macOS binaries are unsigned. This build is stdio plus local HTTP; OAuth, tunnels, and the terminal UI remain in the Python binary.'
+          notes='Python builds are named gemini-hands-* (Linux x86_64, Linux aarch64, and macOS Apple Silicon). Go builds are named gemini-hands-go-* (Linux x86_64, Linux aarch64, macOS Apple Silicon, macOS Intel, and Windows x86_64). The Go binary covers the same MCP feature set as Python, including OAuth, tunnels, and the terminal UI. Code Mode in the Go binary is a pure-Go subset, not embedded CPython: no class, with, match, yield, walrus assignments, or decorators, and re is RE2. chmod +x the Unix files. macOS binaries are unsigned. Linux Go binaries are statically linked. MCP initialize instructions include the workspace root, AGENTS.md and CLAUDE.md when present, and a compact skills index from .agents/skills. list_skills returns the full JSON index. File bodies stay out of the instructions.'
           for _ in 1 2 3 4 5; do
             if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
               break
