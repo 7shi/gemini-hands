@@ -45,7 +45,7 @@ class AcceptanceTests(unittest.TestCase):
             from gemini_hands.branding import icon_png
 
             image_path.write_bytes(icon_png())
-            asyncio.run(_exercise(port, target, image_path))
+            asyncio.run(_exercise(port, target, image_path, Path(workspace).resolve()))
 
             login = urllib.request.Request(
                 f"http://127.0.0.1:{port}/web/login",
@@ -80,13 +80,14 @@ def _owner_token(home: str) -> str:
     return quote(raw["ownerToken"], safe="")
 
 
-async def _exercise(port: int, target: Path, image_path: Path) -> None:
+async def _exercise(port: int, target: Path, image_path: Path, workspace: Path) -> None:
     url = f"http://127.0.0.1:{port}/mcp"
     async with streamable_http_client(url) as (read, write):
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             info = getattr(init, "serverInfo", None) or getattr(init, "server_info")
             assert info.title == "Gemini Hands"
+            assert init.instructions and f"Workspace root: {workspace}" in init.instructions
             assert info.icons
             listed = await session.list_tools()
             names = {tool.name for tool in listed.tools}
