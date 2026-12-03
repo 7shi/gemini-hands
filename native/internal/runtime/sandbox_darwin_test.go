@@ -11,8 +11,8 @@ import (
 )
 
 func TestSeatbeltConfinesWritesAndSensitivePaths(t *testing.T) {
-	if _, err := os.Stat(sandboxExecPath); err != nil {
-		t.Skip("sandbox-exec unavailable")
+	if !sandboxAvailable() {
+		t.Skip("sandbox-exec unavailable (possibly nested sandbox)")
 	}
 
 	ws := Canonical(t.TempDir())
@@ -136,6 +136,138 @@ func TestSeatbeltConfinesWritesAndSensitivePaths(t *testing.T) {
 		if !strings.Contains(diskOut, "Operation not permitted") {
 			t.Fatalf("expected /dev/disk0 blocked by Seatbelt, got:\n%s", diskOut)
 		}
+	}
+}
+
+func TestSeatbeltVirtualHomeSSHConfigOnlyPersonalDeniedAndSandboxRO(t *testing.T) {
+	if !sandboxAvailable() {
+		t.Skip("sandbox-exec unavailable (possibly nested sandbox)")
+	}
+
+	fakeHome := Canonical(t.TempDir())
+	ws := Canonical(t.TempDir())
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	docsDir := filepath.Join(fakeHome, "Documents")
+	customRO := filepath.Join(fakeHome, "custom-ro")
+	for _, dir := range []string{sshDir, docsDir, customRO} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte("[user]\n\tname = ProjectedUser\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sshCfg := filepath.Join(sshDir, "config")
+	sshKnown := filepath.Join(sshDir, "known_hosts")
+	sshKey := filepath.Join(sshDir, "id_ed25519")
+	docsSecret := filepath.Join(docsDir, "private.txt")
+	histFile := filepath.Join(fakeHome, ".zsh_history")
+	customFile := filepath.Join(customRO, "setting.txt")
+	for _, item := range []struct{ p, c string }{
+		{sshCfg, "Host demo-host\n  HostName 10.1.1.1\n"},
+		{sshKnown, "10.1.1.1 ssh-ed25519 AAAA\n"},
+		{sshKey, "SSH_PRIVATE_SECRET\n"},
+		{docsSecret, "DOC_SECRET\n"},
+		{histFile, "export SECRET_HIST=1\n"},
+		{customFile, "CUSTOM_RO_VALUE\n"},
+	} {
+		if err := os.WriteFile(item.p, []byte(item.c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("GEMINI_HANDS_HOME", "")
+	t.Setenv("GEMINI_SPACE_HOME", "")
+
+	rt := New(5000, ws)
+	rt.SetSandboxReadOnly([]string{customRO})
+	session := rt.Session("a1-home")
+
+	checkCmd := strings.Join([]string{
+		"mkdir -p \"$HOME/.myapp\" && echo wrote > \"$HOME/.myapp/cfg\" && cat \"$HOME/.myapp/cfg\"",
+		"git config --global user.name",
+		"cat " + shellQuoteForTest(sshCfg),
+		"cat " + shellQuoteForTest(sshKnown),
+		"cat " + shellQuoteForTest(customFile),
+		"cat " + shellQuoteForTest(sshKey) + " 2>&1 || echo KEY_BLOCKED",
+		"ls " + shellQuoteForTest(sshDir) + " 2>&1 || echo SSH_LS_BLOCKED",
+		"cat " + shellQuoteForTest(docsSecret) + " 2>&1 || echo DOCS_BLOCKED",
+		"cat " + shellQuoteForTest(histFile) + " 2>&1 || echo HIST_BLOCKED",
+		"echo bad >> " + shellQuoteForTest(sshCfg) + " 2>&1 || echo SSH_WRITE_BLOCKED",
+		"echo bad >> " + shellQuoteForTest(customFile) + " 2>&1 || echo RO_WRITE_BLOCKED",
+	}, " ; ")
+	out, err := RunCommand(rt, session, checkCmd, false, 5000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"wrote",
+		"ProjectedUser",
+		"Host demo-host",
+		"10.1.1.1 ssh-ed25519 AAAA",
+		"CUSTOM_RO_VALUE",
+		"KEY_BLOCKED",
+		"SSH_LS_BLOCKED",
+		"DOCS_BLOCKED",
+		"HIST_BLOCKED",
+		"SSH_WRITE_BLOCKED",
+		"RO_WRITE_BLOCKED",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"SSH_PRIVATE_SECRET", "DOC_SECRET", "SECRET_HIST"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("forbidden secret %q leaked in output:\n%s", forbidden, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".myapp")); !os.IsNotExist(err) {
+		t.Fatalf("writes inside virtual HOME leaked to real home: %v", err)
+	}
+
+	vhome := rt.SandboxHome()
+	if vhome == "" {
+		t.Fatal("expected non-empty SandboxHome")
+	}
+	rt.KillAll()
+	if _, err := os.Stat(vhome); !os.IsNotExist(err) {
+		t.Fatalf("expected KillAll to remove SandboxHome %s, err=%v", vhome, err)
+	}
+}
+
+func TestSeatbeltNestedSandboxDegradesToNone(t *testing.T) {
+	if os.Getenv("GEMINI_HANDS_TEST_NESTED_SEATBELT") == "1" {
+		resetSeatbeltProbe()
+		ws := t.TempDir()
+		rt := New(3000, ws)
+		defer rt.KillAll()
+		if rt.SandboxActive() || rt.SandboxMode() != "none" {
+			t.Fatalf("nested sandbox must degrade to none, got active=%v mode=%q", rt.SandboxActive(), rt.SandboxMode())
+		}
+		out, err := RunCommand(rt, rt.Session("nested"), "echo NESTED_OK", false, 3000, false)
+		if err != nil || !strings.Contains(out, "NESTED_OK") || !strings.Contains(out, "code 0") {
+			t.Fatalf("degraded RunCommand failed inside nested seatbelt: out=%q err=%v", out, err)
+		}
+		return
+	}
+
+	if !sandboxAvailable() {
+		t.Skip("outer sandbox-exec unavailable")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(sandboxExecPath, "-p", "(version 1)\n(allow default)\n", exe, "-test.v", "-test.run", "^TestSeatbeltNestedSandboxDegradesToNone$")
+	cmd.Env = append(os.Environ(), "GEMINI_HANDS_TEST_NESTED_SEATBELT=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("nested sandbox child failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "PASS") {
+		t.Fatalf("expected nested child PASS:\n%s", string(out))
 	}
 }
 

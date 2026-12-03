@@ -1,22 +1,45 @@
 package runtime
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
-// seatbeltProfile is the macOS Seatbelt policy for run_command.
-// denyPaths cannot be read or written. readOnlyPaths (~/.ssh) stay readable
-// so SSH Host aliases and private keys work, and writes to them are still
-// denied. The model can read SSH private keys.
-func seatbeltProfile(workspace string, tempDirs, denyPaths, readOnlyPaths []string) string {
-	ws := Canonical(workspace)
+type seatbeltOptions struct {
+	Workspace         string
+	SandboxHome       string
+	TempDirs          []string
+	DenyPaths         []string
+	SSHMetaDirs       []string
+	AllowReadLiterals []string
+	AllowReadSubpaths []string
+	AuditDenied       []string
+}
+
+// seatbeltProfile builds the macOS Seatbelt SBPL profile for run_command.
+// Writes are restricted to workspace, virtual sandbox HOME (excluding .ssh), and
+// temp dirs. Sensitive credential paths (including ~/.ssh private keys) and
+// personal home directories are denied, while safe SSH config/known_hosts
+// literals and explicit --sandbox-ro paths are granted read-only access.
+func seatbeltProfile(opts seatbeltOptions) string {
+	ws := Canonical(opts.Workspace)
+	vhome := ""
+	if strings.TrimSpace(opts.SandboxHome) != "" {
+		vhome = Canonical(opts.SandboxHome)
+	}
+
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
 	b.WriteString("(deny file-write*)\n")
 	b.WriteString("(allow file-write*\n")
 	b.WriteString(`    (subpath "` + sbplString(ws) + "\")\n")
-
 	seenAllow := map[string]struct{}{ws: {}}
-	for _, dir := range tempDirs {
+	if vhome != "" {
+		b.WriteString(`    (subpath "` + sbplString(vhome) + "\")\n")
+		seenAllow[vhome] = struct{}{}
+	}
+	for _, dir := range opts.TempDirs {
 		if strings.TrimSpace(dir) == "" {
 			continue
 		}
@@ -43,31 +66,68 @@ func seatbeltProfile(workspace string, tempDirs, denyPaths, readOnlyPaths []stri
 	}
 	b.WriteString("    (subpath \"/dev/fd\"))\n")
 	b.WriteString(`(deny file-write-unlink (literal "` + sbplString(ws) + "\"))\n")
+	if vhome != "" {
+		vssh := filepath.Join(vhome, ".ssh")
+		b.WriteString(`(deny file-write* (subpath "` + sbplString(vssh) + "\"))\n")
+	}
 	b.WriteString("(deny file-read* file-write* (regex #\"^/dev/r?disk\"))\n")
 
-	// Last matching rule wins, so credential and audit denials stay enforced
-	// even if the workspace or TMPDIR contains them.
-	appendSeatbeltDeny(&b, "file-read* file-write*", expandSandboxPaths(denyPaths, workspace, false))
-	// ~/.ssh write denial comes after the workspace write allow, so the
-	// directory stays read-only even when it sits inside the workspace.
-	// file-read* is not denied.
-	appendSeatbeltDeny(&b, "file-write*", expandSandboxPaths(readOnlyPaths, workspace, true))
+	// Last rule wins: deny sensitive credential roots (including ~/.ssh private
+	// keys), personal folders, and shell histories before selective read allowances.
+	appendSeatbeltRule(&b, "deny", "file-read* file-write*", "subpath", expandSandboxPaths(opts.DenyPaths, ws, false))
+	appendSeatbeltRule(&b, "allow", "file-read-metadata", "literal", uniqueNonEmptyPaths(opts.SSHMetaDirs))
+	appendSeatbeltRule(&b, "allow", "file-read*", "literal", uniqueNonEmptyPaths(opts.AllowReadLiterals))
+	appendSeatbeltRule(&b, "allow", "file-read*", "subpath", expandSandboxPaths(opts.AllowReadSubpaths, ws, false))
+	appendSeatbeltRule(&b, "deny", "file-write*", "subpath", filterWritableAncestors(expandSandboxPaths(opts.AllowReadSubpaths, ws, true), vhome))
+	// Audit denials stay very last so even --sandbox-ro cannot expose the audit log.
+	appendSeatbeltRule(&b, "deny", "file-read* file-write*", "subpath", expandSandboxPaths(opts.AuditDenied, ws, false))
 	return b.String()
 }
 
-func appendSeatbeltDeny(b *strings.Builder, operations string, paths []string) {
+func filterWritableAncestors(paths []string, vhome string) []string {
+	if vhome == "" || len(paths) == 0 {
+		return paths
+	}
+	var out []string
+	for _, p := range paths {
+		if p == vhome || Within(vhome, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func appendSeatbeltRule(b *strings.Builder, verb, ops, matcher string, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
-	b.WriteString("(deny " + operations + "\n")
+	b.WriteString("(" + verb + " " + ops + "\n")
 	for i, p := range paths {
-		b.WriteString(`    (subpath "` + sbplString(p) + `")`)
+		b.WriteString(`    (` + matcher + ` "` + sbplString(p) + `")`)
 		if i == len(paths)-1 {
 			b.WriteString(")\n")
 		} else {
 			b.WriteString("\n")
 		}
 	}
+}
+
+func uniqueNonEmptyPaths(paths []string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" || p == "/" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }
 
 func sbplString(s string) string {

@@ -132,7 +132,7 @@ func runTUI(edit, startIfSaved bool, auditPath string) int {
 	fmt.Println(strings.Join(setup.ClientLines(result.Config), "\n"))
 	fmt.Println(i18n.T("cli.password_label", map[string]any{"token": result.Token}))
 	if result.Start || startIfSaved {
-		return serveConfig(result.Config, auditPath, false)
+		return serveConfig(result.Config, auditPath, false, resolveSandboxRO(nil))
 	}
 	return 0
 }
@@ -379,31 +379,43 @@ func publicSetHost(args []string) bool {
 	return false
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(val string) error {
+	if trimmed := strings.TrimSpace(val); trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
 type stdioFlags struct {
 	workspace  *string
 	hold       *int
 	auditLog   *string
 	noAuditLog *bool
 	noSandbox  *bool
+	sandboxRO  stringSliceFlag
 }
 
-func newStdioFlagSet(out io.Writer) (*flag.FlagSet, stdioFlags) {
+func newStdioFlagSet(out io.Writer) (*flag.FlagSet, *stdioFlags) {
 	fs := flag.NewFlagSet("stdio", flag.ContinueOnError)
 	fs.SetOutput(out)
-	fl := stdioFlags{
+	fl := &stdioFlags{
 		workspace:  fs.String("workspace", "", "Workspace directory bound to this stdio server (default from config.json or ~)"),
 		hold:       fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
 		auditLog:   fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
 		noAuditLog: fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
 		noSandbox:  fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
 	}
+	fs.Var(&fl.sandboxRO, "sandbox-ro", "Extra host path allowed read-only inside the sandbox (repeatable)")
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: gemini-hands stdio [flags]")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Start the MCP server over stdin/stdout for Gemini Desktop or local MCP clients.")
 		fmt.Fprintln(out, "Each server process binds a single workspace, exposes its AGENTS.md / CLAUDE.md and")
 		fmt.Fprintln(out, ".agents/skills in MCP instructions, and isolates run_command with OS sandboxing")
-		fmt.Fprintln(out, "(macOS Seatbelt or Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).")
+		fmt.Fprintln(out, "(macOS Seatbelt or Linux bwrap with virtual $HOME and /tmp; degrades safely if nested/unavailable).")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Flags:")
 		fs.PrintDefaults()
@@ -412,6 +424,7 @@ func newStdioFlagSet(out io.Writer) (*flag.FlagSet, stdioFlags) {
 		fmt.Fprintln(out, "  GEMINI_HANDS_HOME             Override config & default audit directory (~/.gemini-hands)")
 		fmt.Fprintln(out, "  GEMINI_HANDS_AUDIT_LOG        Override audit log path, or off/none to disable")
 		fmt.Fprintln(out, "  GEMINI_HANDS_NO_SANDBOX=1     Disable OS sandbox; use static Confirm guard")
+		fmt.Fprintln(out, "  GEMINI_HANDS_SANDBOX_RO       Extra read-only host paths for sandbox (OS path-list separated)")
 		fmt.Fprintln(out, "  GEMINI_HANDS_NO_LOGIN_PATH=1  Skip probing macOS/Unix login shell PATH")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Example mcpServers entry:")
@@ -433,12 +446,13 @@ type serveFlags struct {
 	auditLog   *string
 	noAuditLog *bool
 	noSandbox  *bool
+	sandboxRO  stringSliceFlag
 }
 
-func newServeFlagSet(out io.Writer) (*flag.FlagSet, serveFlags) {
+func newServeFlagSet(out io.Writer) (*flag.FlagSet, *serveFlags) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(out)
-	fl := serveFlags{
+	fl := &serveFlags{
 		workspace:  fs.String("workspace", "", "Workspace directory bound to this server (default from config.json or ~)"),
 		hold:       fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
 		port:       fs.Int("port", 0, "HTTP listen port (default 7676)"),
@@ -449,6 +463,7 @@ func newServeFlagSet(out io.Writer) (*flag.FlagSet, serveFlags) {
 		noAuditLog: fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
 		noSandbox:  fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
 	}
+	fs.Var(&fl.sandboxRO, "sandbox-ro", "Extra host path allowed read-only inside the sandbox (repeatable)")
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: gemini-hands serve [flags]")
 		fmt.Fprintln(out, "")
@@ -477,7 +492,7 @@ func runStdio(args []string) int {
 		return code
 	}
 	auditPath := resolveAuditLog(*fl.auditLog, *fl.noAuditLog)
-	return serveStdio(cfg, auditPath, *fl.noSandbox)
+	return serveStdio(cfg, auditPath, *fl.noSandbox, resolveSandboxRO(fl.sandboxRO))
 }
 
 func runServe(args []string) int {
@@ -489,12 +504,13 @@ func runServe(args []string) int {
 		return 2
 	}
 	auditPath := resolveAuditLog(*fl.auditLog, *fl.noAuditLog)
+	sandboxRO := resolveSandboxRO(fl.sandboxRO)
 	if *fl.stdio {
 		cfg, code := resolve(*fl.workspace, *fl.hold, 0)
 		if code != 0 {
 			return code
 		}
-		return serveStdio(cfg, auditPath, *fl.noSandbox)
+		return serveStdio(cfg, auditPath, *fl.noSandbox, sandboxRO)
 	}
 	if *fl.setupUI {
 		return runTUI(true, true, auditPath)
@@ -528,10 +544,10 @@ func runServe(args []string) int {
 	if *fl.host != "" {
 		cfg.ListenHost = *fl.host
 	}
-	return serveConfig(cfg, auditPath, *fl.noSandbox)
+	return serveConfig(cfg, auditPath, *fl.noSandbox, sandboxRO)
 }
 
-func serveConfig(cfg config.Config, auditPath string, disableSandbox bool) int {
+func serveConfig(cfg config.Config, auditPath string, disableSandbox bool, sandboxRO []string) int {
 	i18n.ApplyConfig(cfg.Language)
 	if live := instance.Find(&cfg); live != nil {
 		fmt.Println(instance.Format(*live))
@@ -564,6 +580,9 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox bool) int {
 	if disableSandbox {
 		rt.SetSandbox(false)
 	}
+	if len(sandboxRO) > 0 {
+		rt.SetSandboxReadOnly(sandboxRO)
+	}
 	if auditPath != "" {
 		rt.SetAuditLog(auditPath)
 	}
@@ -574,7 +593,7 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox bool) int {
 	fmt.Println(i18n.T("cli.listening", map[string]any{"host": endpoint.ListenHost, "port": endpoint.ListenPort}))
 	fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
 	printPassword()
-	fmt.Println(formatHTTPStartupConfig(rt.Root(), rt.SandboxMode(), auditPath, mcpURL))
+	fmt.Println(formatHTTPStartupConfig(rt.Root(), rt.SandboxMode(), auditPath, mcpURL, rt.SandboxReadOnly()...))
 	owner, _ := auth.LoadOwnerToken()
 	handler := server.HandlerWith(rt, server.Options{
 		Connect: cfg.Connect, PublicBase: cfg.PublicBaseURL, ListenHost: endpoint.ListenHost,
@@ -592,11 +611,14 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox bool) int {
 	return 0
 }
 
-func serveStdio(cfg config.Config, auditPath string, disableSandbox bool) int {
+func serveStdio(cfg config.Config, auditPath string, disableSandbox bool, sandboxRO []string) int {
 	i18n.ApplyConfig(cfg.Language)
 	rt := runtime.New(cfg.HoldMs, cfg.Workspace)
 	if disableSandbox {
 		rt.SetSandbox(false)
+	}
+	if len(sandboxRO) > 0 {
+		rt.SetSandboxReadOnly(sandboxRO)
 	}
 	if auditPath != "" {
 		rt.SetAuditLog(auditPath)
@@ -609,6 +631,7 @@ func serveStdio(cfg config.Config, auditPath string, disableSandbox bool) int {
 		DisableAudit:   auditPath == "",
 		DisableSandbox: disableSandbox,
 		SandboxMode:    rt.SandboxMode(),
+		SandboxRO:      rt.SandboxReadOnly(),
 	}))
 	mcpServer := server.New(rt, true, "", 0)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -620,6 +643,23 @@ func serveStdio(cfg config.Config, auditPath string, disableSandbox bool) int {
 		return 1
 	}
 	return 0
+}
+
+func resolveSandboxRO(flagValues []string) []string {
+	var merged []string
+	if env := strings.TrimSpace(os.Getenv("GEMINI_HANDS_SANDBOX_RO")); env != "" {
+		for _, item := range filepath.SplitList(env) {
+			if t := strings.TrimSpace(item); t != "" {
+				merged = append(merged, t)
+			}
+		}
+	}
+	for _, item := range flagValues {
+		if t := strings.TrimSpace(item); t != "" {
+			merged = append(merged, t)
+		}
+	}
+	return merged
 }
 
 func resolveAuditLog(flagPath string, disable bool) string {

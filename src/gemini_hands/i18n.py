@@ -12,7 +12,7 @@ ZH: dict[str, str] = {
     "cli.help": """Gemini Hands — 本地工作区 MCP 服务（单进程绑定单个工作区目录）。
 
 支持 Gemini 桌面端 stdio 模式（推荐本机使用），也支持本地/远程 HTTP 模式。
-默认行为：自动注入工作区路径、AGENTS.md / CLAUDE.md、.agents/skills 索引；macOS 自动开启 Seatbelt 沙箱，Linux 自动探测并开启 bwrap 沙箱（含虚拟 /tmp，不可用时降级为命令确认拦截）。
+默认行为：自动注入工作区路径、AGENTS.md / CLAUDE.md、.agents/skills 索引；macOS 自动开启 Seatbelt 沙箱，Linux 自动探测并开启 bwrap 沙箱（独立可写虚拟 $HOME + 虚拟 /tmp，遮蔽私钥与个人目录；嵌套受限或不可用时自动降级为命令确认拦截）。
 
 常用命令:
   gemini-hands stdio --workspace <目录>    启动 stdio MCP 服务（适合 Gemini 桌面端 / CLI 客户端）
@@ -34,11 +34,12 @@ ZH: dict[str, str] = {
   元信息:    list_skills, server_info
 
 环境变量:
-  GEMINI_HANDS_HOME           配置与默认审计日志目录（默认 ~/.gemini-hands）
-  GEMINI_HANDS_AUDIT_LOG      审计日志路径，设为 off/none 可关闭（默认 ~/.gemini-hands/audit.jsonl）
-  GEMINI_HANDS_NO_SANDBOX=1   禁用 OS 沙箱（macOS Seatbelt / Linux bwrap），退回命令确认拦截
+  GEMINI_HANDS_HOME            配置与默认审计日志目录（默认 ~/.gemini-hands）
+  GEMINI_HANDS_AUDIT_LOG       审计日志路径，设为 off/none 可关闭（默认 ~/.gemini-hands/audit.jsonl）
+  GEMINI_HANDS_NO_SANDBOX=1    禁用 OS 沙箱（macOS Seatbelt / Linux bwrap），退回命令确认拦截
+  GEMINI_HANDS_SANDBOX_RO      额外只读放行的宿主机路径列表（等同 --sandbox-ro，按路径分隔符拼接）
   GEMINI_HANDS_NO_LOGIN_PATH=1 禁用 Unix 登录 shell PATH 自动继承
-  GEMINI_HANDS_LANG           CLI 提示语言（zh / en）
+  GEMINI_HANDS_LANG            CLI 提示语言（zh / en）
 
 MCP 客户端配置示例 (stdio):
   {
@@ -209,7 +210,7 @@ EN: dict[str, str] = {
     "cli.help": """Gemini Hands — local workspace MCP server (binds one workspace per process).
 
 Supports stdio for Gemini Desktop / local MCP clients (recommended locally) and HTTP for local/remote web clients.
-Automatically injects workspace root, AGENTS.md / CLAUDE.md, and .agents/skills into MCP instructions, and enables OS sandboxing for run_command (macOS Seatbelt / Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).
+Automatically injects workspace root, AGENTS.md / CLAUDE.md, and .agents/skills into MCP instructions, and enables OS sandboxing for run_command (macOS Seatbelt / Linux bwrap with isolated writable HOME and virtual /tmp, degrading safely if unavailable or nested).
 
 Commands:
   gemini-hands stdio --workspace <dir>     Start stdio MCP server (for Gemini Desktop / local MCP clients)
@@ -234,6 +235,7 @@ Environment variables:
   GEMINI_HANDS_HOME            Override config directory (default ~/.gemini-hands)
   GEMINI_HANDS_AUDIT_LOG       JSONL audit log path, or off/none (default ~/.gemini-hands/audit.jsonl)
   GEMINI_HANDS_NO_SANDBOX=1    Disable OS sandbox (macOS Seatbelt / Linux bwrap); use static Confirm guard
+  GEMINI_HANDS_SANDBOX_RO      Extra read-only host paths for sandbox (same as --sandbox-ro, path-list separated)
   GEMINI_HANDS_NO_LOGIN_PATH=1 Skip probing macOS/Unix login shell PATH
   GEMINI_HANDS_LANG            CLI language (en or zh)
 

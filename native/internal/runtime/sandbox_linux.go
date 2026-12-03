@@ -54,23 +54,29 @@ func sandboxName() string {
 	return "bwrap"
 }
 
-func wrapSandboxCommand(cmd *exec.Cmd, workspace string, extraDenied []string) (*exec.Cmd, error) {
+func wrapSandboxCommand(cmd *exec.Cmd, workspace, sandboxHome string, extraRO, auditDenied []string) (*exec.Cmd, error) {
 	bin := usableBwrapPath()
 	if bin == "" {
 		return cmd, nil
 	}
-	ssh, deny := partitionSSH(guard.SensitiveRoots())
-	if len(extraDenied) > 0 {
-		deny = append(append([]string{}, deny...), extraDenied...)
-	}
-	// Read-only ~/.ssh first, then full masks, so an audit file inside
-	// ~/.ssh stays hidden and other credential directories stay masked.
-	readOnly := collectBwrapReadOnly(workspace, ssh, os.Stat)
-	masks := append(readOnly, collectBwrapMasks(workspace, deny, os.Stat)...)
+	home, _ := os.UserHomeDir()
+	deny := append([]string{}, guard.SensitiveRoots()...)
+	deny = append(deny, personalDenyPaths(home, workspace)...)
+
+	var masks []bwrapMask
+	// 1. Mask sensitive roots (incl. ~/.ssh) and personal directories.
+	masks = append(masks, collectBwrapMasks(workspace, deny, os.Stat)...)
+	// 2. Re-expose only safe ~/.ssh config/known_hosts files read-only.
+	masks = append(masks, collectBwrapReadOnly(workspace, safeSSHFiles(home), os.Stat)...)
+	// 3. Apply explicit user --sandbox-ro paths as read-only binds.
+	masks = append(masks, collectBwrapReadOnly(workspace, extraRO, os.Stat)...)
+	// 4. Mask audit log last so it stays hidden even under --sandbox-ro.
+	masks = append(masks, collectBwrapMasks(workspace, auditDenied, os.Stat)...)
+
 	var tail []string
 	if len(cmd.Args) > 1 {
 		tail = cmd.Args[1:]
 	}
-	args := buildBwrapArgs(workspace, masks, cmd.Path, tail)
+	args := buildBwrapArgs(workspace, sandboxHome, masks, cmd.Path, tail)
 	return exec.Command(bin, args...), nil
 }

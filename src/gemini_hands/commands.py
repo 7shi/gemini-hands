@@ -7,7 +7,7 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_hands.runtime import Runtime, Session, Task, destructive_reason, refuse_destructive
-from gemini_hands.sandbox import wrap_sandbox_command
+from gemini_hands.sandbox import sandbox_env_overrides, wrap_sandbox_command
 from gemini_hands.shell_path import merge_env_path
 
 MAX_RETURN_BYTES = 10_240
@@ -31,12 +31,20 @@ async def run_command(
     task_id = f"{session.session_id}/task-{step}"
     workspace = _workspace(runtime)
     argv = [SHELL, "-c", command]
+    sb_home = ""
     if runtime.sandbox_active():
-        argv = wrap_sandbox_command(argv, str(workspace), runtime.audit_denied_paths())
+        sb_home = runtime.sandbox_home()
+        argv = wrap_sandbox_command(
+            argv,
+            str(workspace),
+            runtime.audit_denied_paths(),
+            sandbox_home=sb_home,
+            extra_ro=runtime.sandbox_read_only(),
+        )
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(workspace),
-        env=_env(workspace),
+        env=_env(workspace, sb_home),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -175,7 +183,7 @@ def _workspace(runtime: Runtime) -> Path:
     return path
 
 
-def _env(workspace: Path) -> dict[str, str]:
+def _env(workspace: Path, sandbox_home: str = "") -> dict[str, str]:
     overrides = {
         "PWD": str(workspace),
         "TERM": "dumb",
@@ -184,6 +192,8 @@ def _env(workspace: Path) -> dict[str, str]:
         "COLUMNS": "80",
         "LINES": "24",
     }
+    if sandbox_home:
+        overrides.update(sandbox_env_overrides(str(Path.home()), sandbox_home, os.environ))
     current_path = os.environ.get("PATH", "")
     env = {key: value for key, value in os.environ.items() if key != "PATH" and key not in overrides}
     merged = merge_env_path(current_path)

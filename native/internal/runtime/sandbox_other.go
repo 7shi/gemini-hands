@@ -8,6 +8,6 @@ func sandboxAvailable() bool { return false }
 
 func sandboxName() string { return "none" }
 
-func wrapSandboxCommand(cmd *exec.Cmd, _ string, _ []string) (*exec.Cmd, error) {
+func wrapSandboxCommand(cmd *exec.Cmd, _, _ string, _, _ []string) (*exec.Cmd, error) {
 	return cmd, nil
 }

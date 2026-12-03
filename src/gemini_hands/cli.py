@@ -24,6 +24,7 @@ from gemini_hands.startup import (
     format_http_startup,
     format_stdio_startup,
     resolve_audit_log,
+    resolve_sandbox_ro,
     resolved_command,
     stdio_mcp_config,
 )
@@ -103,6 +104,12 @@ def _add_runtime_flags(parser: argparse.ArgumentParser, *, http: bool) -> None:
     parser.add_argument("--audit-log", default="", help="JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)")
     parser.add_argument("--no-audit-log", action="store_true", help="Disable JSONL audit logging")
     parser.add_argument("--no-sandbox", action="store_true", help="Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command")
+    parser.add_argument(
+        "--sandbox-ro",
+        action="append",
+        default=[],
+        help="Extra host path allowed read-only inside the sandbox (repeatable)",
+    )
     if http:
         parser.add_argument("--port", type=int, default=0, help="HTTP listen port (default 7676)")
         parser.add_argument("--listen-host", default="", help="HTTP listen host address (default from config.json)")
@@ -112,7 +119,7 @@ _STDIO_DESCRIPTION = """\
 Start the MCP server over stdin/stdout for Gemini Desktop or local MCP clients.
 Each server process binds a single workspace, exposes its AGENTS.md / CLAUDE.md and
 .agents/skills in MCP instructions, and isolates run_command with OS sandboxing
-(macOS Seatbelt or Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).
+(macOS Seatbelt or Linux bwrap with virtual $HOME and /tmp; degrades safely if nested/unavailable).
 """
 
 _SERVE_DESCRIPTION = """\
@@ -133,6 +140,7 @@ Environment variables:
   GEMINI_HANDS_HOME             Override config & default audit directory (~/.gemini-hands)
   GEMINI_HANDS_AUDIT_LOG        Override audit log path, or off/none to disable
   GEMINI_HANDS_NO_SANDBOX=1     Disable OS sandbox; use static Confirm guard
+  GEMINI_HANDS_SANDBOX_RO       Extra read-only host paths for sandbox (OS path-list separated)
   GEMINI_HANDS_NO_LOGIN_PATH=1  Skip probing macOS/Unix login shell PATH
 
 Example mcpServers entry:
@@ -278,7 +286,12 @@ def run_tui(
     _use(result.config)
     _print_saved(result)
     if result.start or start_if_saved:
-        run_http(result.config, audit_path=audit_path, disable_sandbox=disable_sandbox)
+        run_http(
+            result.config,
+            audit_path=audit_path,
+            disable_sandbox=disable_sandbox,
+            sandbox_ro=resolve_sandbox_ro([]),
+        )
 
 
 def run_init(args: argparse.Namespace) -> None:
@@ -422,11 +435,14 @@ def run_stdio(args: argparse.Namespace) -> None:
         hold = args.hold_ms
     audit = resolve_audit_log(args.audit_log, args.no_audit_log)
     disable = bool(args.no_sandbox)
+    sandbox_ro = resolve_sandbox_ro(getattr(args, "sandbox_ro", []))
     from gemini_hands.runtime import Runtime
 
     preview = Runtime(hold, workspace)
     if disable:
         preview.set_sandbox(False)
+    if sandbox_ro:
+        preview.set_sandbox_read_only(sandbox_ro)
     root = str(preview.workspace_root())
     print(
         format_stdio_startup(
@@ -437,10 +453,11 @@ def run_stdio(args: argparse.Namespace) -> None:
             disable_audit=not audit,
             disable_sandbox=disable,
             sandbox_mode=preview.sandbox_mode(),
+            sandbox_ro=preview.sandbox_read_only(),
         ),
         file=sys.stderr,
     )
-    serve_stdio(hold, workspace, audit_path=audit, disable_sandbox=disable)
+    serve_stdio(hold, workspace, audit_path=audit, disable_sandbox=disable, sandbox_ro=preview.sandbox_read_only())
 
 
 def _config_for_serve() -> Config:
@@ -476,7 +493,13 @@ def _print_password_line() -> None:
     print(t("cli.password_hint"))
 
 
-def run_http(config: Config, *, audit_path: str = "", disable_sandbox: bool = False) -> None:
+def run_http(
+    config: Config,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
+) -> None:
     _use(config)
     live = find_running_server(config)
     if live is not None:
@@ -504,14 +527,31 @@ def run_http(config: Config, *, audit_path: str = "", disable_sandbox: bool = Fa
     preview = Runtime(bound.config.hold_ms, bound.config.workspace)
     if disable_sandbox:
         preview.set_sandbox(False)
-    print(format_http_startup(str(preview.workspace_root()), preview.sandbox_mode(), audit_path, mcp_url))
-    serve(bound.config, bound.sock, audit_path=audit_path, disable_sandbox=disable_sandbox)
+    if sandbox_ro:
+        preview.set_sandbox_read_only(list(sandbox_ro))
+    print(
+        format_http_startup(
+            str(preview.workspace_root()),
+            preview.sandbox_mode(),
+            audit_path,
+            mcp_url,
+            sandbox_ro=preview.sandbox_read_only(),
+        )
+    )
+    serve(
+        bound.config,
+        bound.sock,
+        audit_path=audit_path,
+        disable_sandbox=disable_sandbox,
+        sandbox_ro=preview.sandbox_read_only(),
+    )
 
 
 def run_serve(args: argparse.Namespace) -> None:
     audit = resolve_audit_log(args.audit_log, args.no_audit_log)
+    sandbox_ro = resolve_sandbox_ro(getattr(args, "sandbox_ro", []))
     config = _apply_runtime_overrides(_config_for_serve(), args)
-    run_http(config, audit_path=audit, disable_sandbox=bool(args.no_sandbox))
+    run_http(config, audit_path=audit, disable_sandbox=bool(args.no_sandbox), sandbox_ro=sandbox_ro)
 
 
 def _apply_runtime_overrides(config: Config, args: argparse.Namespace) -> Config:

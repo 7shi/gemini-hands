@@ -2,6 +2,7 @@
 package runtime
 
 import (
+	"os"
 	"sync"
 	"time"
 
@@ -22,6 +23,8 @@ type Runtime struct {
 	requireWeb     bool
 	approvalURL    string
 	sandboxEnabled bool
+	sandboxHome    string
+	sandboxRO      []string
 	activity       []Activity
 	approvals      map[string]Approval
 	closers        []func()
@@ -88,6 +91,57 @@ func (rt *Runtime) auditDeniedPaths() []string {
 		return nil
 	}
 	return []string{p, p + ".1"}
+}
+
+// SetSandboxReadOnly replaces the list of extra host paths mounted or allowed read-only inside the sandbox.
+func (rt *Runtime) SetSandboxReadOnly(paths []string) {
+	norm := normalizeReadOnlyPaths(paths)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.sandboxRO = norm
+}
+
+// SandboxReadOnly returns a copy of extra read-only host paths configured for the sandbox.
+func (rt *Runtime) SandboxReadOnly() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]string, len(rt.sandboxRO))
+	copy(out, rt.sandboxRO)
+	return out
+}
+
+// SandboxHome lazily creates and returns the isolated writable virtual $HOME for sandboxed commands.
+// Returns "" when sandboxing is inactive.
+func (rt *Runtime) SandboxHome() string {
+	rt.mu.Lock()
+	if !rt.sandboxEnabled {
+		rt.mu.Unlock()
+		return ""
+	}
+	if rt.sandboxHome != "" {
+		existing := rt.sandboxHome
+		rt.mu.Unlock()
+		return existing
+	}
+	rt.mu.Unlock()
+
+	realHome, _ := os.UserHomeDir()
+	created, err := prepareSandboxHome(realHome)
+	if err != nil {
+		return ""
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if !rt.sandboxEnabled {
+		_ = os.RemoveAll(created)
+		return ""
+	}
+	if rt.sandboxHome == "" {
+		rt.sandboxHome = created
+		return created
+	}
+	_ = os.RemoveAll(created)
+	return rt.sandboxHome
 }
 
 // OnClose registers a callback invoked when KillAll shuts down the runtime.

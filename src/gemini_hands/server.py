@@ -30,6 +30,7 @@ def build_server(
     *,
     audit_path: str = "",
     disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
 ) -> tuple[MCPServer, Runtime]:
     base = endpoint.public_base_url or endpoint.local_base_url
     remote = endpoint.connect != "local"
@@ -39,7 +40,7 @@ def build_server(
         require_web_approval=remote,
         approval_url=f"{base}/web" if remote else None,
     )
-    _apply_runtime_policy(runtime, audit_path, disable_sandbox)
+    _apply_runtime_policy(runtime, audit_path, disable_sandbox, sandbox_ro)
     owner = load_owner_token()
     provider = None
     auth = None
@@ -122,10 +123,16 @@ def http_app(
     *,
     audit_path: str = "",
     disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
 ) -> tuple[Starlette, Endpoint, Runtime]:
     endpoint = resolve_endpoint(config)
     server, runtime = build_server(
-        config, endpoint, runtime, audit_path=audit_path, disable_sandbox=disable_sandbox,
+        config,
+        endpoint,
+        runtime,
+        audit_path=audit_path,
+        disable_sandbox=disable_sandbox,
+        sandbox_ro=sandbox_ro,
     )
     app = server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -140,13 +147,25 @@ def http_app(
     return app, endpoint, runtime
 
 
-def serve(config: Config, sock=None, *, audit_path: str = "", disable_sandbox: bool = False) -> None:
+def serve(
+    config: Config,
+    sock=None,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
+) -> None:
     import uvicorn
 
     from gemini_hands.i18n import apply_config_language
 
     apply_config_language(config.language)
-    app, endpoint, runtime = http_app(config, audit_path=audit_path, disable_sandbox=disable_sandbox)
+    app, endpoint, runtime = http_app(
+        config,
+        audit_path=audit_path,
+        disable_sandbox=disable_sandbox,
+        sandbox_ro=sandbox_ro,
+    )
     server_config = uvicorn.Config(
         app,
         host=endpoint.listen_host,
@@ -167,10 +186,11 @@ def build_stdio_server(
     *,
     audit_path: str = "",
     disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
 ) -> tuple[MCPServer, Runtime]:
     """Build the stdio MCP server. Does not start the transport."""
     runtime = Runtime(hold_ms, workspace)
-    _apply_runtime_policy(runtime, audit_path, disable_sandbox)
+    _apply_runtime_policy(runtime, audit_path, disable_sandbox, sandbox_ro)
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
@@ -206,10 +226,15 @@ def serve_stdio(
     *,
     audit_path: str = "",
     disable_sandbox: bool = False,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Speak MCP on stdin and stdout. Human logs stay on stderr."""
     server, runtime = build_stdio_server(
-        hold_ms, workspace, audit_path=audit_path, disable_sandbox=disable_sandbox,
+        hold_ms,
+        workspace,
+        audit_path=audit_path,
+        disable_sandbox=disable_sandbox,
+        sandbox_ro=sandbox_ro,
     )
     try:
         server.run(transport="stdio")
@@ -217,9 +242,16 @@ def serve_stdio(
         runtime.kill_all()
 
 
-def _apply_runtime_policy(runtime: Runtime, audit_path: str, disable_sandbox: bool) -> None:
+def _apply_runtime_policy(
+    runtime: Runtime,
+    audit_path: str,
+    disable_sandbox: bool,
+    sandbox_ro: list[str] | tuple[str, ...] = (),
+) -> None:
     if disable_sandbox:
         runtime.set_sandbox(False)
+    if sandbox_ro:
+        runtime.set_sandbox_read_only(list(sandbox_ro))
     if audit_path:
         runtime.set_audit_log(audit_path)
 

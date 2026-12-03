@@ -7,78 +7,126 @@ import (
 	"testing"
 )
 
-func TestSeatbeltProfileSSHReadableWriteDenied(t *testing.T) {
-	profile := seatbeltProfile(
-		"/work/demo",
-		[]string{"/tmp"},
-		[]string{"/home/me/.gnupg", "/home/me/Library/Keychains"},
-		[]string{"/home/me/.ssh"},
-	)
-	if !strings.Contains(profile, "(deny file-write*)") {
-		t.Fatalf("missing default write deny:\n%s", profile)
+func TestSeatbeltProfileA1VirtualHomeAndSSH(t *testing.T) {
+	vhome := "/tmp/sb-home-123"
+	canonVhome := Canonical(vhome)
+	profile := seatbeltProfile(seatbeltOptions{
+		Workspace:         "/work/demo",
+		SandboxHome:       vhome,
+		TempDirs:          []string{"/tmp"},
+		DenyPaths:         []string{"/home/me/.ssh", "/home/me/.gnupg", "/home/me/Documents", "/home/me/Library/Keychains"},
+		SSHMetaDirs:       []string{"/home/me/.ssh"},
+		AllowReadLiterals: []string{"/home/me/.ssh/config", "/home/me/.ssh/known_hosts"},
+		AllowReadSubpaths: []string{"/home/me/.custom_tool"},
+		AuditDenied:       []string{"/home/me/.custom_tool/audit.jsonl"},
+	})
+	for _, want := range []string{
+		"(deny file-write*)",
+		`(subpath "/work/demo")`,
+		`(subpath "` + canonVhome + `")`,
+		`(deny file-write* (subpath "` + canonVhome + `/.ssh"))`,
+		`(literal "/home/me/.ssh")`,
+		`(literal "/home/me/.ssh/config")`,
+		`(literal "/home/me/.ssh/known_hosts")`,
+		`(subpath "/home/me/.custom_tool")`,
+	} {
+		if !strings.Contains(profile, want) {
+			t.Fatalf("missing %q in profile:\n%s", want, profile)
+		}
 	}
-	if !strings.Contains(profile, "(subpath \"/work/demo\")") {
-		t.Fatalf("missing workspace write allow:\n%s", profile)
+
+	denySSHAt := strings.Index(profile, "(deny file-read* file-write*\n")
+	metaAt := strings.Index(profile, "(allow file-read-metadata\n")
+	allowLitAt := strings.Index(profile, "(allow file-read*\n")
+	roSubAt := strings.LastIndex(profile, "(allow file-read*\n")
+	auditDenyAt := strings.LastIndex(profile, "(deny file-read* file-write*\n")
+	if denySSHAt < 0 || metaAt < denySSHAt || allowLitAt < metaAt || roSubAt < allowLitAt || auditDenyAt < roSubAt {
+		t.Fatalf("unexpected SBPL rule ordering:\n%s", profile)
 	}
-	gnupg := denyRuleBefore(profile, "/home/me/.gnupg")
-	if !strings.HasPrefix(gnupg, "(deny file-read* file-write*") {
-		t.Fatalf("gnupg should stay unreadable:\n%s", gnupg)
-	}
-	keys := denyRuleBefore(profile, "Keychains")
-	if !strings.HasPrefix(keys, "(deny file-read* file-write*") {
-		t.Fatalf("keychains should stay unreadable:\n%s", keys)
-	}
-	ssh := denyRuleBefore(profile, "/home/me/.ssh")
-	if !strings.HasPrefix(ssh, "(deny file-write*") || strings.HasPrefix(ssh, "(deny file-read*") {
-		t.Fatalf("ssh should deny writes only:\n%s", ssh)
-	}
-	allowAt := strings.Index(profile, "(allow file-write*")
-	sshAt := strings.Index(profile, "/home/me/.ssh")
-	if allowAt < 0 || sshAt < allowAt {
-		t.Fatalf("ssh write deny must follow the workspace write allow:\n%s", profile)
-	}
-	readAt := strings.Index(profile, "(deny file-read* file-write*\n")
-	writeOnlyAt := strings.LastIndex(profile, "(deny file-write*\n")
-	if readAt < 0 || writeOnlyAt < 0 || writeOnlyAt < readAt {
-		t.Fatalf("expected read/write deny then ssh write-only deny:\n%s", profile)
-	}
-	readBlock := profile[readAt:writeOnlyAt]
-	if strings.Contains(readBlock, ".ssh") {
-		t.Fatalf("ssh must not be in the read deny block:\n%s", readBlock)
+	if !strings.Contains(profile[auditDenyAt:], "/home/me/.custom_tool/audit.jsonl") {
+		t.Fatalf("audit denial must be in the final deny block:\n%s", profile)
 	}
 }
 
-func TestSeatbeltProfileSkipsSSHAncestorOfWorkspace(t *testing.T) {
-	base := Canonical(t.TempDir())
-	ssh := filepath.Join(base, ".ssh")
-	workspace := filepath.Join(ssh, "proj")
-	if err := os.MkdirAll(workspace, 0o755); err != nil {
+func TestPersonalDenyPathsAndSafeSSHFiles(t *testing.T) {
+	home := Canonical(t.TempDir())
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	profile := seatbeltProfile(workspace, nil, nil, []string{ssh})
-	if strings.Contains(profile, `(subpath "`+ssh+`")`) {
-		t.Fatalf("write-denying an ancestor of the workspace would freeze it:\n%s", profile)
+	for _, name := range []string{"config", "known_hosts", "id_ed25519", "id_rsa"} {
+		if err := os.WriteFile(filepath.Join(sshDir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	inside := filepath.Join(base, "home")
-	nested := filepath.Join(inside, ".ssh")
-	if err := os.MkdirAll(nested, 0o755); err != nil {
-		t.Fatal(err)
+
+	safe := safeSSHFiles(home)
+	joined := strings.Join(safe, "\n")
+	if !strings.Contains(joined, filepath.Join(sshDir, "config")) || !strings.Contains(joined, filepath.Join(sshDir, "known_hosts")) {
+		t.Fatalf("expected config and known_hosts in safeSSHFiles, got %v", safe)
 	}
-	homeProfile := seatbeltProfile(inside, nil, []string{filepath.Join(inside, ".gnupg")}, []string{nested})
-	rule := denyRuleBefore(homeProfile, nested)
-	if !strings.HasPrefix(rule, "(deny file-write*") || strings.HasPrefix(rule, "(deny file-read*") {
-		t.Fatalf("ssh inside the workspace should be write-only denied:\n%s", rule)
+	if strings.Contains(joined, "id_ed25519") || strings.Contains(joined, "id_rsa") {
+		t.Fatalf("private keys must never appear in safeSSHFiles, got %v", safe)
+	}
+
+	docsProject := filepath.Join(home, "Documents", "proj")
+	denyForDocs := personalDenyPaths(home, docsProject)
+	for _, p := range denyForDocs {
+		if filepath.Base(p) == "Documents" {
+			t.Fatalf("Documents should not be denied when workspace is inside it: %v", denyForDocs)
+		}
+	}
+	denyForOther := personalDenyPaths(home, filepath.Join(home, "code"))
+	hasDocs, hasZshHist := false, false
+	for _, p := range denyForOther {
+		switch filepath.Base(p) {
+		case "Documents":
+			hasDocs = true
+		case ".zsh_history":
+			hasZshHist = true
+		}
+	}
+	if !hasDocs || !hasZshHist {
+		t.Fatalf("expected Documents and .zsh_history in personalDenyPaths, got %v", denyForOther)
 	}
 }
 
-func denyRuleBefore(profile, needle string) string {
-	idx := strings.Index(profile, needle)
-	if idx < 0 {
-		return ""
+func TestPrepareSandboxHomeAndEnvOverrides(t *testing.T) {
+	realHome := Canonical(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(realHome, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	last := strings.LastIndex(profile[:idx], "(deny ")
-	if last < 0 {
-		return ""
+	if err := os.MkdirAll(filepath.Join(realHome, "go"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	return profile[last:]
+	if err := os.WriteFile(filepath.Join(realHome, ".gitconfig"), []byte("[user]\n\tname = Ada\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".ssh", "config"), []byte("Host demo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".ssh", "id_rsa"), []byte("PRIVATE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vhome, err := prepareSandboxHome(realHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(vhome) })
+
+	if data, err := os.ReadFile(filepath.Join(vhome, ".gitconfig")); err != nil || !strings.Contains(string(data), "Ada") {
+		t.Fatalf("projected .gitconfig missing: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(vhome, ".ssh", "config")); err != nil || !strings.Contains(string(data), "Host demo") {
+		t.Fatalf("projected .ssh/config missing: %q %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(vhome, ".ssh", "id_rsa")); !os.IsNotExist(err) {
+		t.Fatalf("private key must NOT be copied to virtual home: %v", err)
+	}
+
+	env := sandboxEnvOverrides(realHome, vhome, map[string]string{"PATH": "/usr/bin"})
+	if env["HOME"] != vhome || env["XDG_CACHE_HOME"] != filepath.Join(vhome, ".cache") || env["GOPATH"] != filepath.Join(realHome, "go") {
+		t.Fatalf("unexpected sandboxEnvOverrides: %#v", env)
+	}
 }
