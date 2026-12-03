@@ -67,6 +67,9 @@ _PARAM_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za
 _REDIR_PREFIX_RE = re.compile(r"^(?:\d*(?:<<<|<<|>>|<>|<|>)|&>>|&>)")
 _REDIR_TOKEN_RE = re.compile(r"^(?:\d*(?:<<<|<<|>>|<>|<|>)|&>>|&>)$")
 _SENSITIVE_HOME_REL = (
+    # ~/.ssh stays here so the command guard still refuses named paths when the
+    # sandbox is off. The OS sandbox allows reads of ~/.ssh and still denies
+    # writes; that exception lives in sandbox.py, not in this list.
     ".ssh",
     ".gnupg",
     ".aws",

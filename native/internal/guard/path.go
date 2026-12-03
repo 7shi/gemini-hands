@@ -19,6 +19,9 @@ const maxBrace = 64
 var paramRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 var sensitiveRel = []string{
+	// .ssh stays in this list so the command guard still refuses named paths
+	// when the sandbox is off. The OS sandbox allows reads and denies writes;
+	// see runtime partitionSSH.
 	".ssh",
 	".gnupg",
 	".aws",
