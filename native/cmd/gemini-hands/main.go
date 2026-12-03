@@ -5,8 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -37,7 +39,7 @@ func main() {
 			usage(os.Stderr)
 			os.Exit(2)
 		}
-		os.Exit(runTUI(false, false))
+		os.Exit(runTUI(false, false, resolveAuditLog("", false)))
 	}
 	switch os.Args[1] {
 	case "stdio":
@@ -45,7 +47,7 @@ func main() {
 	case "serve":
 		os.Exit(runServe(os.Args[2:]))
 	case "setup":
-		os.Exit(runTUI(true, false))
+		os.Exit(runTUI(true, false, resolveAuditLog("", false)))
 	case "init":
 		os.Exit(runInit(os.Args[2:]))
 	case "doctor", "status":
@@ -63,11 +65,38 @@ func main() {
 	case "version", "--version", "-version":
 		fmt.Printf("gemini-hands native %s\n", version.Version)
 	case "help", "--help", "-h":
-		fmt.Println(i18n.T("cli.help", nil))
+		os.Exit(runHelp(os.Args[2:], os.Stdout))
 	default:
 		fmt.Println(i18n.T("cli.help", nil))
 		os.Exit(2)
 	}
+}
+
+func runHelp(args []string, out io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "stdio":
+			fs, _ := newStdioFlagSet(out)
+			fs.Usage()
+			return 0
+		case "serve":
+			fs, _ := newServeFlagSet(out)
+			fs.Usage()
+			return 0
+		case "init":
+			_ = runInitWithOutput([]string{"-h"}, out)
+			return 0
+		case "config":
+			fmt.Fprintln(out, "Usage: gemini-hands config [show|path|set <key=value ...>]")
+			fmt.Fprintln(out, "Examples:")
+			fmt.Fprintln(out, "  gemini-hands config show")
+			fmt.Fprintln(out, "  gemini-hands config path")
+			fmt.Fprintln(out, "  gemini-hands config set workspace=~/project language=zh")
+			return 0
+		}
+	}
+	fmt.Fprintln(out, i18n.T("cli.help", nil))
+	return 0
 }
 
 func usage(out *os.File) { fmt.Fprintln(out, i18n.T("cli.help", nil)) }
@@ -77,7 +106,7 @@ func isTTY() bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
-func runTUI(edit, startIfSaved bool) int {
+func runTUI(edit, startIfSaved bool, auditPath string) int {
 	var existing *config.Config
 	if cfg, err := config.Load(); err == nil {
 		existing = &cfg
@@ -96,21 +125,28 @@ func runTUI(edit, startIfSaved bool) int {
 	fmt.Println(strings.Join(setup.ClientLines(result.Config), "\n"))
 	fmt.Println(i18n.T("cli.password_label", map[string]any{"token": result.Token}))
 	if result.Start || startIfSaved {
-		return serveConfig(result.Config)
+		return serveConfig(result.Config, auditPath, false)
 	}
 	return 0
 }
 
 func runInit(args []string) int {
+	return runInitWithOutput(args, os.Stderr)
+}
+
+func runInitWithOutput(args []string, out io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	connect := fs.String("connect", "", "local, tailscale, cloudflare, or public")
-	public := fs.String("public-url", "", "https origin")
-	port := fs.Int("port", config.DefaultPort, "listen port")
-	host := fs.String("listen-host", "", "listen address")
-	workspace := fs.String("workspace", "~", "workspace")
-	language := fs.String("language", "", "en or zh")
+	fs.SetOutput(out)
+	connect := fs.String("connect", "", "Connection mode: local, tailscale, cloudflare, or public")
+	public := fs.String("public-url", "", "Public https origin (required for public mode)")
+	port := fs.Int("port", config.DefaultPort, "HTTP listen port")
+	host := fs.String("listen-host", "", "HTTP listen address")
+	workspace := fs.String("workspace", "~", "Workspace directory bound to this server")
+	language := fs.String("language", "", "UI/CLI language: en or zh")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if *connect == "" {
@@ -336,42 +372,125 @@ func publicSetHost(args []string) bool {
 	return false
 }
 
-func runStdio(args []string) int {
+type stdioFlags struct {
+	workspace  *string
+	hold       *int
+	auditLog   *string
+	noAuditLog *bool
+	noSandbox  *bool
+}
+
+func newStdioFlagSet(out io.Writer) (*flag.FlagSet, stdioFlags) {
 	fs := flag.NewFlagSet("stdio", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	workspace := fs.String("workspace", "", "")
-	hold := fs.Int("hold-ms", 0, "")
+	fs.SetOutput(out)
+	fl := stdioFlags{
+		workspace:  fs.String("workspace", "", "Workspace directory bound to this stdio server (default from config.json or ~)"),
+		hold:       fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
+		auditLog:   fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
+		noAuditLog: fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
+		noSandbox:  fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
+	}
+	fs.Usage = func() {
+		fmt.Fprintln(out, "Usage: gemini-hands stdio [flags]")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Start the MCP server over stdin/stdout for Gemini Desktop or local MCP clients.")
+		fmt.Fprintln(out, "Each server process binds a single workspace, exposes its AGENTS.md / CLAUDE.md and")
+		fmt.Fprintln(out, ".agents/skills in MCP instructions, and isolates run_command with OS sandboxing")
+		fmt.Fprintln(out, "(macOS Seatbelt or Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Flags:")
+		fs.PrintDefaults()
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Environment variables:")
+		fmt.Fprintln(out, "  GEMINI_HANDS_HOME             Override config & default audit directory (~/.gemini-hands)")
+		fmt.Fprintln(out, "  GEMINI_HANDS_AUDIT_LOG        Override audit log path, or off/none to disable")
+		fmt.Fprintln(out, "  GEMINI_HANDS_NO_SANDBOX=1     Disable OS sandbox; use static Confirm guard")
+		fmt.Fprintln(out, "  GEMINI_HANDS_NO_LOGIN_PATH=1  Skip probing macOS/Unix login shell PATH")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Example mcpServers entry:")
+		fmt.Fprintln(out, stdioMCPConfigJSON(stdioStartupOptions{
+			Command:   "gemini-hands",
+			Workspace: "/abs/path/to/project",
+		}))
+	}
+	return fs, fl
+}
+
+type serveFlags struct {
+	workspace  *string
+	hold       *int
+	port       *int
+	host       *string
+	stdio      *bool
+	setupUI    *bool
+	auditLog   *string
+	noAuditLog *bool
+	noSandbox  *bool
+}
+
+func newServeFlagSet(out io.Writer) (*flag.FlagSet, serveFlags) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(out)
+	fl := serveFlags{
+		workspace:  fs.String("workspace", "", "Workspace directory bound to this server (default from config.json or ~)"),
+		hold:       fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
+		port:       fs.Int("port", 0, "HTTP listen port (default 7676)"),
+		host:       fs.String("listen-host", "", "HTTP listen host address (default from config.json)"),
+		stdio:      fs.Bool("stdio", false, "Run MCP over stdin/stdout instead of HTTP (same as 'gemini-hands stdio')"),
+		setupUI:    fs.Bool("setup", false, "Open interactive setup TUI before starting"),
+		auditLog:   fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
+		noAuditLog: fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
+		noSandbox:  fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
+	}
+	fs.Usage = func() {
+		fmt.Fprintln(out, "Usage: gemini-hands serve [flags]")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Start the MCP HTTP server from ~/.gemini-hands/config.json (or pass --stdio).")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Flags:")
+		fs.PrintDefaults()
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Examples:")
+		fmt.Fprintln(out, "  gemini-hands serve --workspace /abs/path/to/project --port 7676")
+		fmt.Fprintln(out, "  gemini-hands serve --stdio --workspace /abs/path/to/project")
+	}
+	return fs, fl
+}
+
+func runStdio(args []string) int {
+	fs, fl := newStdioFlagSet(os.Stderr)
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
-	cfg, code := resolve(*workspace, *hold, 0)
+	cfg, code := resolve(*fl.workspace, *fl.hold, 0)
 	if code != 0 {
 		return code
 	}
-	return serveStdio(cfg)
+	auditPath := resolveAuditLog(*fl.auditLog, *fl.noAuditLog)
+	return serveStdio(cfg, auditPath, *fl.noSandbox)
 }
 
 func runServe(args []string) int {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	workspace := fs.String("workspace", "", "")
-	hold := fs.Int("hold-ms", 0, "")
-	port := fs.Int("port", 0, "")
-	host := fs.String("listen-host", "", "")
-	stdio := fs.Bool("stdio", false, "")
-	setupUI := fs.Bool("setup", false, "")
+	fs, fl := newServeFlagSet(os.Stderr)
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
-	if *stdio {
-		cfg, code := resolve(*workspace, *hold, 0)
+	auditPath := resolveAuditLog(*fl.auditLog, *fl.noAuditLog)
+	if *fl.stdio {
+		cfg, code := resolve(*fl.workspace, *fl.hold, 0)
 		if code != 0 {
 			return code
 		}
-		return serveStdio(cfg)
+		return serveStdio(cfg, auditPath, *fl.noSandbox)
 	}
-	if *setupUI {
-		return runTUI(true, true)
+	if *fl.setupUI {
+		return runTUI(true, true, auditPath)
 	}
 	cfg, err := config.Load()
 	if errors.Is(err, config.ErrNotFound) {
@@ -379,33 +498,33 @@ func runServe(args []string) int {
 			fmt.Fprintln(os.Stderr, i18n.T("err.no_config", map[string]any{"path": config.Path()}))
 			return 1
 		}
-		return runTUI(false, true)
+		return runTUI(false, true, auditPath)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if *workspace != "" {
-		expanded, err := config.ExpandWorkspace(*workspace)
+	if *fl.workspace != "" {
+		expanded, err := config.ExpandWorkspace(*fl.workspace)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		cfg.Workspace = expanded
 	}
-	if *hold != 0 {
-		cfg.HoldMs = *hold
+	if *fl.hold != 0 {
+		cfg.HoldMs = *fl.hold
 	}
-	if *port != 0 {
-		cfg.ListenPort = *port
+	if *fl.port != 0 {
+		cfg.ListenPort = *fl.port
 	}
-	if *host != "" {
-		cfg.ListenHost = *host
+	if *fl.host != "" {
+		cfg.ListenHost = *fl.host
 	}
-	return serveConfig(cfg)
+	return serveConfig(cfg, auditPath, *fl.noSandbox)
 }
 
-func serveConfig(cfg config.Config) int {
+func serveConfig(cfg config.Config, auditPath string, disableSandbox bool) int {
 	i18n.ApplyConfig(cfg.Language)
 	if live := instance.Find(&cfg); live != nil {
 		fmt.Println(instance.Format(*live))
@@ -434,10 +553,21 @@ func serveConfig(cfg config.Config) int {
 	}
 	defer instance.Clear(false)
 	endpoint := config.ResolveEndpoint(cfg)
+	rt := runtime.New(cfg.HoldMs, cfg.Workspace)
+	if disableSandbox {
+		rt.SetSandbox(false)
+	}
+	if auditPath != "" {
+		rt.SetAuditLog(auditPath)
+	}
+	mcpURL := fmt.Sprintf("http://127.0.0.1:%d/mcp", endpoint.ListenPort)
+	if len(endpoint.MCPURLs) > 0 {
+		mcpURL = endpoint.MCPURLs[len(endpoint.MCPURLs)-1]
+	}
 	fmt.Println(i18n.T("cli.listening", map[string]any{"host": endpoint.ListenHost, "port": endpoint.ListenPort}))
 	fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
 	printPassword()
-	rt := runtime.New(cfg.HoldMs, cfg.Workspace)
+	fmt.Println(formatHTTPStartupConfig(rt.Root(), rt.SandboxMode(), auditPath, mcpURL))
 	owner, _ := auth.LoadOwnerToken()
 	handler := server.HandlerWith(rt, server.Options{
 		Connect: cfg.Connect, PublicBase: cfg.PublicBaseURL, ListenHost: endpoint.ListenHost,
@@ -455,10 +585,24 @@ func serveConfig(cfg config.Config) int {
 	return 0
 }
 
-func serveStdio(cfg config.Config) int {
+func serveStdio(cfg config.Config, auditPath string, disableSandbox bool) int {
 	i18n.ApplyConfig(cfg.Language)
 	rt := runtime.New(cfg.HoldMs, cfg.Workspace)
-	fmt.Fprintln(os.Stderr, i18n.T("cli.stdio_started", nil))
+	if disableSandbox {
+		rt.SetSandbox(false)
+	}
+	if auditPath != "" {
+		rt.SetAuditLog(auditPath)
+	}
+	fmt.Fprintln(os.Stderr, formatStdioStartup(stdioStartupOptions{
+		Command:        resolvedBinaryPath(),
+		Workspace:      rt.Root(),
+		HoldMs:         cfg.HoldMs,
+		AuditPath:      auditPath,
+		DisableAudit:   auditPath == "",
+		DisableSandbox: disableSandbox,
+		SandboxMode:    rt.SandboxMode(),
+	}))
 	mcpServer := server.New(rt, true, "", 0)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -469,6 +613,25 @@ func serveStdio(cfg config.Config) int {
 		return 1
 	}
 	return 0
+}
+
+func resolveAuditLog(flagPath string, disable bool) string {
+	if disable {
+		return ""
+	}
+	val := strings.TrimSpace(flagPath)
+	if val == "" {
+		val = strings.TrimSpace(os.Getenv("GEMINI_HANDS_AUDIT_LOG"))
+	}
+	if val != "" {
+		switch strings.ToLower(val) {
+		case "off", "none", "false", "0":
+			return ""
+		default:
+			return val
+		}
+	}
+	return filepath.Join(config.Dir(), "audit.jsonl")
 }
 
 func resolve(workspace string, hold, port int) (config.Config, int) {

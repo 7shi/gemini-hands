@@ -25,3 +25,5 @@ func killProcess(cmd *exec.Cmd) {
 	_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 	_ = cmd.Process.Kill()
 }
+
+func mergeEnvPath(base string) string { return base }

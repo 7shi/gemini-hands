@@ -34,6 +34,8 @@ func TestLanguageMatchesPythonWorker(t *testing.T) {
 		"return [abs(n) for n in (-2, 3)]",
 		"return (min(3, 1, 2), max([4, 9, 1]))",
 		"return (divmod(7, 3), pow(2, 5), round(1.25, 1))",
+		"return (round(5), round(5, 2), round(125, -1))",
+		"await sleep(0)\nreturn 1",
 		"return (chr(65), ord('B'), isinstance(True, int))",
 		"return 'abcdef'[1:4] + '|' + 'abcdef'[::-1]",
 		"return {'a': 1, 'b': 2}.get('c', 0)",

@@ -16,13 +16,17 @@ type Runtime struct {
 	HoldMs    int
 	Workspace string
 
-	mu          sync.Mutex
-	sessions    map[string]*Session
-	locks       map[string]*sync.Mutex
-	requireWeb  bool
-	approvalURL string
-	activity    []Activity
-	approvals   map[string]Approval
+	mu             sync.Mutex
+	sessions       map[string]*Session
+	locks          map[string]*sync.Mutex
+	requireWeb     bool
+	approvalURL    string
+	sandboxEnabled bool
+	activity       []Activity
+	approvals      map[string]Approval
+	closers        []func()
+	auditPath      string
+	auditFileMu    sync.Mutex
 }
 
 // Session is one MCP client. A path it writes is claimed against other sessions.
@@ -46,11 +50,54 @@ func New(holdMs int, workspace string) *Runtime {
 		holdMs = 45_000
 	}
 	return &Runtime{
-		HoldMs:    holdMs,
-		Workspace: workspace,
-		sessions:  make(map[string]*Session),
-		locks:     make(map[string]*sync.Mutex),
+		HoldMs:         holdMs,
+		Workspace:      workspace,
+		sessions:       make(map[string]*Session),
+		locks:          make(map[string]*sync.Mutex),
+		sandboxEnabled: sandboxAvailable(),
 	}
+}
+
+// SandboxActive reports whether OS-level command sandboxing (e.g. macOS Seatbelt) is enabled.
+func (rt *Runtime) SandboxActive() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.sandboxEnabled
+}
+
+// SetSandbox enables or disables OS-level command sandboxing when supported on this platform.
+func (rt *Runtime) SetSandbox(enabled bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.sandboxEnabled = enabled && sandboxAvailable()
+}
+
+// SandboxMode returns the active sandbox backend name ("seatbelt" or "none").
+func (rt *Runtime) SandboxMode() string {
+	if rt.SandboxActive() {
+		return sandboxName()
+	}
+	return "none"
+}
+
+func (rt *Runtime) auditDeniedPaths() []string {
+	rt.mu.Lock()
+	p := rt.auditPath
+	rt.mu.Unlock()
+	if p == "" {
+		return nil
+	}
+	return []string{p, p + ".1"}
+}
+
+// OnClose registers a callback invoked when KillAll shuts down the runtime.
+func (rt *Runtime) OnClose(fn func()) {
+	if fn == nil {
+		return
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.closers = append(rt.closers, fn)
 }
 
 // Root is the canonical workspace directory file tools are confined to.

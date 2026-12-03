@@ -23,20 +23,33 @@ import (
 func New(rt *runtime.Runtime, stdio bool, listenHost string, listenPort int) *mcp.Server {
 	info := func() string { return httpInfo(rt, listenHost, listenPort) }
 	if stdio {
-		info = stdioInfo
+		info = func() string { return stdioInfo(rt) }
 	}
 	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "gemini-hands",
-		Title:   "Gemini Hands",
-		Version: version.Version,
-	}, &mcp.ServerOptions{Instructions: tools.Instructions(rt.Root())})
+		Name:        "gemini-hands",
+		Title:       "Gemini Hands",
+		Description: "Local workspace file, search, command, and Code Mode MCP server.",
+		Version:     version.Version,
+		Icons: []mcp.Icon{{
+			Source:   web.SVGDataURI(),
+			MIMEType: "image/svg+xml",
+			Sizes:    []string{"any"},
+		}},
+	}, &mcp.ServerOptions{
+		Instructions: tools.InstructionsFor(rt),
+		Capabilities: &mcp.ServerCapabilities{
+			Tools: &mcp.ToolCapabilities{ListChanged: false},
+		},
+	})
+	mgr := codemode.NewManager()
+	rt.OnClose(func() { mgr.CloseAll() })
 	tools.Mount(server, rt, info)
-	tools.MountCode(server, rt, codemode.NewManager())
+	tools.MountCode(server, rt, mgr)
 	return server
 }
 
-func stdioInfo() string {
-	return `{"transport":"stdio","local":true}`
+func stdioInfo(rt *runtime.Runtime) string {
+	return fmt.Sprintf(`{"transport":"stdio","local":true,"sandbox":%s}`, jsontext.Quote(rt.SandboxMode()))
 }
 
 func httpInfo(rt *runtime.Runtime, host string, port int) string {
@@ -45,7 +58,8 @@ func httpInfo(rt *runtime.Runtime, host string, port int) string {
 		`"connect":"local",` +
 		`"localMcp":` + jsontext.Quote(local) + `,` +
 		`"publicMcp":null,` +
-		`"workspace":` + jsontext.Quote(rt.Workspace) +
+		`"workspace":` + jsontext.Quote(rt.Workspace) + `,` +
+		`"sandbox":` + jsontext.Quote(rt.SandboxMode()) +
 		"}"
 }
 

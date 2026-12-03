@@ -1,10 +1,14 @@
 package files
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestWriteReadEditRoundTrip(t *testing.T) {
@@ -120,5 +124,68 @@ func TestReadImageMagic(t *testing.T) {
 	}
 	if _, _, ok, err := ReadImage(text); err != nil || ok {
 		t.Fatalf("text file looked like an image: %v %v", ok, err)
+	}
+}
+
+func TestReadFileByteOffsetPagination(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "long-single-line.txt")
+	content := strings.Repeat("abc中🚀", 8000) // > 80 KB in one line, multi-byte UTF-8
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	offsetRe := regexp.MustCompile(`ByteOffset (\d+)`)
+	var rebuilt strings.Builder
+	var nextOffset *int
+	chunks := 0
+	for {
+		out, err := ReadFile(path, nil, nil, nextOffset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(out) || strings.Contains(out, "\uFFFD") {
+			t.Fatalf("chunk %d invalid utf8", chunks)
+		}
+		nl := strings.IndexByte(out, '\n')
+		if nl < 0 {
+			t.Fatalf("missing header newline: %q", out)
+		}
+		header := out[:nl]
+		rebuilt.WriteString(out[nl+1:])
+		chunks++
+		if chunks > 10 {
+			t.Fatalf("too many chunks (%d), header=%q", chunks, header)
+		}
+		m := offsetRe.FindStringSubmatch(header)
+		if m == nil {
+			break
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextOffset = &n
+	}
+	if chunks < 2 {
+		t.Fatalf("expected >= 2 chunks, got %d", chunks)
+	}
+	if rebuilt.String() != "1: "+content {
+		t.Fatalf("reconstructed mismatch: got len %d, want len %d", rebuilt.Len(), len("1: "+content))
+	}
+
+	manyLines := filepath.Join(dir, "many-lines.txt")
+	var lb strings.Builder
+	for i := 1; i <= 805; i++ {
+		fmt.Fprintf(&lb, "line-%d\n", i)
+	}
+	if err := os.WriteFile(manyLines, []byte(lb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outLines, err := ReadFile(manyLines, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outLines, "StartLine 801") {
+		t.Fatalf("expected StartLine 801 hint in header: %s", strings.SplitN(outLines, "\n", 2)[0])
 	}
 }

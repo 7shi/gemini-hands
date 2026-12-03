@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"compress/zlib"
+	"encoding/base64"
 	"encoding/binary"
 	"hash/crc32"
 )
@@ -76,3 +77,8 @@ func writeChunk(b *bytes.Buffer, kind string, data []byte) {
 
 // PNG returns the served icon bytes.
 func PNG() []byte { return iconPNG() }
+
+// SVGDataURI returns a base64 data URI for the SVG server icon.
+func SVGDataURI() string {
+	return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(iconSVG))
+}

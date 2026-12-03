@@ -3,12 +3,20 @@ package runtime
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luckfu/gemini-hands/native/internal/toolerr"
 )
 
-const approvalTTL = 5 * time.Minute
+const (
+	approvalTTL       = 5 * time.Minute
+	maxAuditFileBytes = 5 * 1024 * 1024
+)
 
 // Activity is one row on the audit page.
 type Activity struct {
@@ -38,17 +46,68 @@ func (rt *Runtime) WebApproval() (bool, string) {
 	return rt.requireWeb, rt.approvalURL
 }
 
-// Record appends an audit row.
-func (rt *Runtime) Record(sessionID, tool, args, output string, isError bool) {
+// SetAuditLog enables or disables appending JSONL audit records to path.
+func (rt *Runtime) SetAuditLog(path string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	rt.auditPath = strings.TrimSpace(path)
+}
+
+// Record appends an audit row.
+func (rt *Runtime) Record(sessionID, tool, args, output string, isError bool) {
+	clippedArgs := clip(args, 500)
+	clippedOut := clip(output, 1500)
+	rt.mu.Lock()
 	rt.activity = append(rt.activity, Activity{
 		At: time.Now().Format("15:04:05"), SessionID: sessionID, Tool: tool,
-		Args: clip(args, 500), Output: clip(output, 1500), IsError: isError,
+		Args: clippedArgs, Output: clippedOut, IsError: isError,
 	})
 	if len(rt.activity) > 200 {
 		rt.activity = rt.activity[len(rt.activity)-200:]
 	}
+	auditPath := rt.auditPath
+	rt.mu.Unlock()
+	if auditPath != "" {
+		rt.appendAuditLine(auditPath, sessionID, tool, clippedArgs, clippedOut, isError)
+	}
+}
+
+type auditRecord struct {
+	TS      string `json:"ts"`
+	Session string `json:"session"`
+	Tool    string `json:"tool"`
+	Args    string `json:"args"`
+	Output  string `json:"output"`
+	IsError bool   `json:"isError"`
+}
+
+func (rt *Runtime) appendAuditLine(path, sessionID, tool, args, output string, isError bool) {
+	line, err := json.Marshal(auditRecord{
+		TS:      time.Now().Format(time.RFC3339),
+		Session: sessionID,
+		Tool:    tool,
+		Args:    args,
+		Output:  output,
+		IsError: isError,
+	})
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	rt.auditFileMu.Lock()
+	defer rt.auditFileMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	if info, err := os.Stat(path); err == nil && info.Size() >= maxAuditFileBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(line)
+	_ = f.Close()
 }
 
 // Activity returns the newest calls last.
@@ -138,10 +197,17 @@ func (rt *Runtime) pruneApprovalsLocked() {
 }
 
 func clip(text string, limit int) string {
-	if len(text) <= limit {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(text) <= limit {
 		return text
 	}
-	return text[:limit] + "…"
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "…"
 }
 
 func secret(n int) string {

@@ -7,10 +7,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckfu/gemini-hands/native/internal/runtime"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	return runtime.Canonical(t.TempDir())
+}
+
 func TestAbsentFilesKeepOnlyTheWorkspaceRoot(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	index := Load(root)
 	text := Render("GUIDE\n", root, index)
 	if !strings.HasPrefix(text, "GUIDE\n") || !strings.HasSuffix(text, "Workspace root: "+root+"\n") {
@@ -26,7 +33,7 @@ func TestAbsentFilesKeepOnlyTheWorkspaceRoot(t *testing.T) {
 }
 
 func TestConventionsAndSkillsOmitBodies(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	writeFile(t, filepath.Join(root, "AGENTS.md"), "# agents\nSECRET_AGENTS_BODY\n")
 	writeFile(t, filepath.Join(root, "CLAUDE.md"), "# claude\nSECRET_CLAUDE_BODY\n")
 	writeSkill(t, root, "demo", "---\nname: demo\ndescription: Demo skill\n---\nSECRET_SKILL_BODY\n")
@@ -54,7 +61,7 @@ func TestConventionsAndSkillsOmitBodies(t *testing.T) {
 }
 
 func TestOnlyAgentsSkillsIsScanned(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	writeSkill(t, root, "visible", "---\nname: visible\ndescription: shown\n---\nVISIBLE_BODY\n")
 	writeFile(t, filepath.Join(root, ".claude", "skills", "hidden", "SKILL.md"), "---\nname: claude-skill\ndescription: hidden\n---\n")
 	writeFile(t, filepath.Join(root, ".opencode", "skills", "hidden", "SKILL.md"), "---\nname: opencode-skill\ndescription: hidden\n---\n")
@@ -78,7 +85,7 @@ func TestOnlyAgentsSkillsIsScanned(t *testing.T) {
 }
 
 func TestFrontmatterSanitizationAndStableNameOrder(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	dirty := "---\nname: \"bad\x00name\x1b[2m\"\ndescription: >\n  hello\n  world — injected\n---\nBODY_MARKER_9f3a\n"
 	writeSkill(t, root, "dirty", dirty)
 	writeSkill(t, root, "long", "---\nname: "+strings.Repeat("n", 80)+"\ndescription: "+strings.Repeat("d", 200)+"\n---\nLONG_BODY\n")
@@ -117,7 +124,7 @@ func TestFrontmatterSanitizationAndStableNameOrder(t *testing.T) {
 }
 
 func TestSymlinkEscapesAndSensitivePathsAreSkipped(t *testing.T) {
-	parent := t.TempDir()
+	parent := canonicalTempDir(t)
 	root := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(filepath.Join(root, ".agents", "skills"), 0o755); err != nil {
 		t.Fatal(err)
@@ -204,7 +211,7 @@ func TestBudgetOverflowKeepsThePrefix(t *testing.T) {
 }
 
 func TestRealBudgetOverflowAndListSkills(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	writeFile(t, filepath.Join(root, "AGENTS.md"), "agents\n")
 	for number := 0; number < 40; number++ {
 		name := "skill-" + pad(number)
@@ -232,7 +239,7 @@ func TestRealBudgetOverflowAndListSkills(t *testing.T) {
 }
 
 func TestIndexCapIs200(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	for number := 0; number < 205; number++ {
 		name := "skill-" + pad(number)
 		writeSkill(t, root, name, "---\nname: "+name+"\ndescription: x\n---\n")
@@ -257,7 +264,7 @@ func TestIndexCapIs200(t *testing.T) {
 }
 
 func TestCacheIsReusedUntilMtimeChanges(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	path := writeSkill(t, root, "demo", "---\nname: demo\ndescription: Demo skill\n---\n")
 	first := Load(root)
 	second := Load(root)
@@ -287,6 +294,64 @@ func TestRenderMatchesPythonBudgetShape(t *testing.T) {
 	text := render("GUIDE\n", "/work", index, InstructionBudget)
 	if text != "GUIDE\nWorkspace root: /work\n" {
 		t.Fatalf("%q", text)
+	}
+}
+
+func TestRenderIncludesOmittedCount(t *testing.T) {
+	index := Index{
+		Workspace: "/work",
+		Omitted:   5,
+		Skills: []Skill{
+			{Name: "s0", Description: "desc0", Path: "/work/s0.md"},
+			{Name: "s1", Description: "desc1", Path: "/work/s1.md"},
+			{Name: "s2", Description: "desc2", Path: "/work/s2.md"},
+		},
+	}
+	wide := render("GUIDE\n", "/work", index, 10000)
+	if !strings.Contains(wide, "… and 5 more skills, call list_skills") {
+		t.Fatalf("expected omitted count in wide render: %s", wide)
+	}
+	prefix := "GUIDE\nWorkspace root: /work\n\nSkills:\n"
+	first := "s0 — desc0 — /work/s0.md\n"
+	note := "… and 7 more skills, call list_skills\n"
+	tight := render("GUIDE\n", "/work", index, len(prefix+first+note))
+	if !strings.Contains(tight, "s0 —") || strings.Contains(tight, "s1 —") || !strings.Contains(tight, strings.TrimRight(note, "\n")) {
+		t.Fatalf("expected omitted + truncated count (7): %s", tight)
+	}
+}
+
+func TestJSONRespectsByteBudget(t *testing.T) {
+	items := make([]Skill, MaxSkills)
+	longDesc := strings.Repeat("中", 160) // 480 bytes UTF-8
+	for i := range items {
+		items[i] = Skill{
+			Name:        "skill-" + pad(i),
+			Description: longDesc,
+			Path:        "/workspace/.agents/skills/skill-" + pad(i) + "/SKILL.md",
+		}
+	}
+	index := Index{
+		Workspace: "/workspace",
+		Skills:    items,
+	}
+	raw, err := index.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxSkillsJSONBytes {
+		t.Fatalf("JSON exceeded byte budget: %d > %d", len(raw), maxSkillsJSONBytes)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatal(err)
+	}
+	gotSkills := skillsOf(t, payload)
+	omitted := int(payload["omitted"].(float64))
+	if len(gotSkills) == 0 || len(gotSkills) >= MaxSkills {
+		t.Fatalf("expected trimmed skills within budget, got %d", len(gotSkills))
+	}
+	if omitted != MaxSkills-len(gotSkills) {
+		t.Fatalf("omitted=%d, want %d", omitted, MaxSkills-len(gotSkills))
 	}
 }
 

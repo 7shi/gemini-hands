@@ -75,6 +75,12 @@ func IsSensitive(raw string) bool {
 	return false
 }
 
+// SensitiveRoots returns the sensitive credential paths and config directories
+// that must never be exposed to tools or child commands.
+func SensitiveRoots() []string {
+	return sensitiveRoots()
+}
+
 func sensitiveRoots() []string {
 	home := homeDir()
 	raws := []string{config.Dir()}

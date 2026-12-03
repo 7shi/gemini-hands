@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -17,7 +20,9 @@ import (
 	"github.com/luckfu/gemini-hands/native/internal/toolerr"
 )
 
-const guide = `These tools run on the owner's computer. Pass absolute paths inside the configured workspace directory; file and search tools are confined to that workspace and deny sensitive credential paths. run_command starts in the configured workspace.
+const maxToolOutputBytes = 64 * 1024
+
+const baseGuide = `These tools run on the owner's computer. Pass absolute paths inside the configured workspace directory; file and search tools are confined to that workspace and deny sensitive credential paths. run_command starts in the configured workspace.
 
 Prefer list_dir, grep_search, and find_by_name for looking around. Use run_command for tests, builds, and git.
 
@@ -25,17 +30,35 @@ read_file returns 1-based line numbers for text files and inline image content f
 
 Non-daemon commands wait on the server before returning. If a command comes back with a task id, call manage_task with Action "status" and that TaskId; the server waits again until it finishes or the hold expires.
 
-When a change touches many files, call execute with an async Python body. Example: text = await tools.read_file({"Path": "/abs/path"}); return text. The same shape works for write_file, edit_file, run_command, manage_task, list_dir, grep_search, and find_by_name.
+When a change touches many files, call execute with an async Python-subset body. Each await tools.* call returns {"text": str, "isError": bool}. Example: res = await tools.read_file({"Path": "/abs/path"}); return res["text"]. The same shape works for write_file, edit_file, run_command, manage_task, list_dir, grep_search, and find_by_name. Note: this Go worker is not CPython; imports, class, with, match, yield, walrus (:=), and decorators are rejected, and re uses Go RE2 (no backreferences or look-around).
 
 A path written by one Gemini session is claimed. Another session cannot write that path or its children.
 
-Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.
 `
+
+func guideText(sandboxMode string) string {
+	switch sandboxMode {
+	case "seatbelt":
+		return baseGuide + "Commands run inside a macOS Seatbelt sandbox: files inside the workspace are fully authorized for read and write, while writes outside the workspace (other than temporary directories) and access to sensitive credential paths are blocked by the OS.\n"
+	case "bwrap":
+		return baseGuide + "Commands run inside a Linux bubblewrap (bwrap) sandbox: files inside the workspace are fully authorized for read and write, /tmp is an isolated virtual temporary directory, and writes outside the workspace or access to sensitive credential paths are blocked by the OS.\n"
+	default:
+		return baseGuide + "Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.\n"
+	}
+}
 
 // Instructions is the initialize text: the tool guide, the workspace root, then
 // any AGENTS.md / CLAUDE.md lines and the .agents/skills index.
 func Instructions(root string) string {
-	return skills.Render(guide, root, skills.Load(root))
+	return skills.Render(guideText("none"), root, skills.Load(root))
+}
+
+// InstructionsFor renders the initialize text using rt's workspace and sandbox policy.
+func InstructionsFor(rt *runtime.Runtime) string {
+	if rt == nil {
+		return ""
+	}
+	return skills.Render(guideText(rt.SandboxMode()), rt.Root(), skills.Load(rt.Root()))
 }
 
 // Result is the text (and optional image) a tool returns.
@@ -103,6 +126,7 @@ func Mount(server *mcp.Server, rt *runtime.Runtime, serverInfo func() string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "read_file",
 		Description: "Read a text file (with line numbers, up to 800 lines or 46080 bytes) or an image file (PNG/JPEG/GIF/WebP up to 5 MB) inside the workspace.",
+		Annotations: readOnlyHints("Read File"),
 		InputSchema: schema([]string{"Path"},
 			prop{"Path", "string", "Absolute path of the file inside the workspace."},
 			prop{"StartLine", "integer", "First line to read, starting at 1."},
@@ -110,31 +134,37 @@ func Mount(server *mcp.Server, rt *runtime.Runtime, serverInfo func() string) {
 			prop{"ByteOffset", "integer", "Byte offset into the selected text."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in ReadFileIn) (*mcp.CallToolResult, any, error) {
-		result, err := ReadFile(rt, sessionID(req), in)
+		sid := sessionID(req)
+		result, err := ReadFile(rt, sid, in)
 		if err != nil {
+			recordCall(rt, sid, "read_file", in, "", err)
 			return nil, nil, err
 		}
-		return callResult(rt, sessionID(req), "", result), nil, nil
+		return callResultRecorded(rt, sid, "", "read_file", in, result), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "write_file",
 		Description: "Create or replace a regular file inside the workspace. Parent directories are created. Set Overwrite or Append when the file exists.",
+		Annotations: writeHints("Write File", false, false),
 		InputSchema: schema([]string{"Path", "Content"},
 			prop{"Path", "string", "Absolute path of the file inside the workspace."},
 			prop{"Content", "string", "Full contents to write."},
 			prop{"Overwrite", "boolean", "Replace an existing file."},
-			prop{"Append", "boolean", "Append to an existing file."},
+			prop{"Append", "boolean", "Append to an existing file (prepends a newline if the file does not end with one)."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in WriteFileIn) (*mcp.CallToolResult, any, error) {
-		text, err := WriteFile(rt, sessionID(req), in)
+		sid := sessionID(req)
+		text, err := WriteFile(rt, sid, in)
 		if err != nil {
+			recordCall(rt, sid, "write_file", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "write_file", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "edit_file",
 		Description: "Replace exact Target text in a file inside the workspace. Target must match exactly once unless ReplaceAll is true.",
+		Annotations: writeHints("Edit File", false, false),
 		InputSchema: schema([]string{"Path", "Target", "Replacement"},
 			prop{"Path", "string", "Absolute path of the file inside the workspace."},
 			prop{"Target", "string", "Exact text to replace."},
@@ -142,26 +172,32 @@ func Mount(server *mcp.Server, rt *runtime.Runtime, serverInfo func() string) {
 			prop{"ReplaceAll", "boolean", "Replace every occurrence instead of requiring a unique match."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in EditFileIn) (*mcp.CallToolResult, any, error) {
-		text, err := EditFile(rt, sessionID(req), in)
+		sid := sessionID(req)
+		text, err := EditFile(rt, sid, in)
 		if err != nil {
+			recordCall(rt, sid, "edit_file", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "edit_file", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_dir",
 		Description: "List one directory inside the workspace. Prefer this over a shell ls.",
+		Annotations: readOnlyHints("List Directory"),
 		InputSchema: schema([]string{"Path"}, prop{"Path", "string", "Absolute directory path inside the workspace."}),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in PathIn) (*mcp.CallToolResult, any, error) {
+		sid := sessionID(req)
 		text, err := ListDir(rt, in.Path)
 		if err != nil {
+			recordCall(rt, sid, "list_dir", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "list_dir", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "grep_search",
 		Description: "Search file contents under a workspace path. Prefer this over a shell grep.",
+		Annotations: readOnlyHints("Search File Contents"),
 		InputSchema: schema([]string{"Path", "Query"},
 			prop{"Path", "string", "Absolute file or directory inside the workspace."},
 			prop{"Query", "string", "Text to find. A regular expression when IsRegex is true."},
@@ -169,79 +205,94 @@ func Mount(server *mcp.Server, rt *runtime.Runtime, serverInfo func() string) {
 			prop{"IsRegex", "boolean", "Treat Query as a regular expression."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in GrepIn) (*mcp.CallToolResult, any, error) {
+		sid := sessionID(req)
 		text, err := Grep(rt, in)
 		if err != nil {
+			recordCall(rt, sid, "grep_search", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "grep_search", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_by_name",
 		Description: "Find files or directories by name glob inside the workspace. Prefer this over find or ls.",
+		Annotations: readOnlyHints("Find Files by Name"),
 		InputSchema: schema([]string{"Path", "Pattern"},
 			prop{"Path", "string", "Absolute directory to search inside the workspace."},
 			prop{"Pattern", "string", "Glob matched against each name, such as *.py."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in FindIn) (*mcp.CallToolResult, any, error) {
+		sid := sessionID(req)
 		text, err := Find(rt, in)
 		if err != nil {
+			recordCall(rt, sid, "find_by_name", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "find_by_name", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "run_command",
 		Description: "Run a shell command in the workspace. The server waits for it to finish. A long command returns a task id for manage_task.",
+		Annotations: writeHints("Run Shell Command", false, true),
 		InputSchema: schema([]string{"CommandLine", "toolSummary", "WaitMsBeforeAsync"},
 			prop{"CommandLine", "string", "Exact command line."},
 			prop{"toolSummary", "string", "Short noun phrase describing the command."},
 			prop{"WaitMsBeforeAsync", "integer", "Hint from 500 to 10000. The server may wait longer."},
 			prop{"IsDaemon", "boolean", "True for a process that should stay running, such as a dev server."},
-			prop{"Confirm", "boolean", "True only after the user confirms a previously refused command."},
+			prop{"Confirm", "boolean", "Optional confirmation flag used only when OS sandboxing is inactive and a command was refused."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in RunIn) (*mcp.CallToolResult, any, error) {
-		text, err := Run(rt, sessionID(req), in)
+		sid := sessionID(req)
+		text, err := Run(rt, sid, in)
 		if err != nil {
+			recordCall(rt, sid, "run_command", in, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "run_command", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "manage_task",
 		Description: "List, wait on, write to, or kill a background command from this session.",
+		Annotations: writeHints("Manage Background Task", false, false),
 		InputSchema: schema([]string{"Action"},
-			prop{"Action", "string", "list, status, send_input, or kill."},
+			enumProp{"Action", "string", "Operation to perform on background tasks.", []string{"list", "status", "send_input", "kill"}},
 			prop{"TaskId", "string", "Task id returned by run_command."},
 			prop{"Input", "string", "Bytes to write to the task. Required for send_input."},
 		),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in ManageIn) (*mcp.CallToolResult, any, error) {
-		text, err := Manage(rt, sessionID(req), in)
+		sid := sessionID(req)
+		text, err := Manage(rt, sid, in)
 		if err != nil {
+			recordCall(rt, sid, "manage_task", in, "", err)
 			return nil, nil, err
 		}
 		skip := ""
 		if in.TaskID != nil {
 			skip = *in.TaskID
 		}
-		return textResult(rt, sessionID(req), skip, text), nil, nil
+		return textResultRecorded(rt, sid, skip, "manage_task", in, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_skills",
 		Description: "Return the workspace skill and convention index as JSON (name, description, and absolute path). Does not include file bodies.",
+		Annotations: readOnlyHints("List Workspace Skills"),
 		InputSchema: schema(nil),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, any, error) {
+		sid := sessionID(req)
 		text, err := skills.Load(rt.Root()).JSON()
 		if err != nil {
+			recordCall(rt, sid, "list_skills", empty{}, "", err)
 			return nil, nil, err
 		}
-		return textResult(rt, sessionID(req), "", text), nil, nil
+		return textResultRecorded(rt, sid, "", "list_skills", empty{}, text), nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "server_info",
 		Description: "Report how this process is reachable. Does not read files or run commands.",
+		Annotations: readOnlyHints("Server Info"),
 		InputSchema: schema(nil),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ empty) (*mcp.CallToolResult, any, error) {
-		return textResult(rt, sessionID(req), "", serverInfo()), nil, nil
+		return textResultRecorded(rt, sessionID(req), "", "server_info", empty{}, serverInfo()), nil, nil
 	})
 }
 
@@ -391,19 +442,99 @@ func sessionID(req *mcp.CallToolRequest) string {
 	return session.ID()
 }
 
-func textResult(rt *runtime.Runtime, sessionID, skip, text string) *mcp.CallToolResult {
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: text + rt.TakeNotices(sessionID, skip)}},
+func textResultRecorded(rt *runtime.Runtime, sessionID, skip, name string, args any, text string) *mcp.CallToolResult {
+	capped := capToolOutput(text)
+	notices := strings.TrimSpace(rt.TakeNotices(sessionID, skip))
+	recorded := capped
+	content := []mcp.Content{&mcp.TextContent{Text: capped}}
+	if notices != "" {
+		notices = capToolOutput(notices)
+		recorded = capped + "\n\n" + notices
+		content = append(content, &mcp.TextContent{Text: notices})
 	}
+	recordCall(rt, sessionID, name, args, recorded, nil)
+	return &mcp.CallToolResult{Content: content}
 }
 
-func callResult(rt *runtime.Runtime, sessionID, skip string, result Result) *mcp.CallToolResult {
-	text := result.Text + rt.TakeNotices(sessionID, skip)
-	content := []mcp.Content{&mcp.TextContent{Text: text}}
+func callResultRecorded(rt *runtime.Runtime, sessionID, skip, name string, args any, result Result) *mcp.CallToolResult {
+	capped := capToolOutput(result.Text)
+	notices := strings.TrimSpace(rt.TakeNotices(sessionID, skip))
+	recorded := capped
+	content := []mcp.Content{&mcp.TextContent{Text: capped}}
 	if len(result.Image) > 0 {
 		content = append(content, &mcp.ImageContent{Data: result.Image, MIMEType: result.ImageMIME})
 	}
+	if notices != "" {
+		notices = capToolOutput(notices)
+		recorded = capped + "\n\n" + notices
+		content = append(content, &mcp.TextContent{Text: notices})
+	}
+	recordCall(rt, sessionID, name, args, recorded, nil)
 	return &mcp.CallToolResult{Content: content}
+}
+
+func capToolOutput(text string) string {
+	if len(text) <= maxToolOutputBytes {
+		return text
+	}
+	const suffix = "\n\n<output truncated at 64 KB to protect context; narrow your query or paginate>"
+	limit := maxToolOutputBytes - len(suffix)
+	if limit < 0 {
+		limit = 0
+	}
+	return trimUTF8String(text, limit) + suffix
+}
+
+func trimUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func recordCall(rt *runtime.Runtime, sessionID, name string, args any, output string, err error) {
+	argText := ""
+	if args != nil {
+		if raw, mErr := json.Marshal(args); mErr == nil {
+			argText = string(raw)
+		} else {
+			argText = fmt.Sprint(args)
+		}
+	}
+	if err != nil {
+		rt.Record(sessionID, name, argText, err.Error(), true)
+		return
+	}
+	rt.Record(sessionID, name, argText, output, false)
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func readOnlyHints(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    true,
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  true,
+		OpenWorldHint:   boolPtr(false),
+	}
+}
+
+func writeHints(title string, idempotent, openWorld bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    false,
+		DestructiveHint: boolPtr(true),
+		IdempotentHint:  idempotent,
+		OpenWorldHint:   boolPtr(openWorld),
+	}
 }
 
 func wrapOS(name string, err error) error {
@@ -432,19 +563,43 @@ func wrapOS(name string, err error) error {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+type propItem interface {
+	schemaEntry() (string, map[string]any)
+}
+
 type prop struct {
 	name string
 	typ  string
 	desc string
 }
 
-func schema(required []string, props ...prop) json.RawMessage {
+func (p prop) schemaEntry() (string, map[string]any) {
+	return p.name, map[string]any{
+		"type":        p.typ,
+		"description": p.desc,
+	}
+}
+
+type enumProp struct {
+	name string
+	typ  string
+	desc string
+	enum []string
+}
+
+func (p enumProp) schemaEntry() (string, map[string]any) {
+	return p.name, map[string]any{
+		"type":        p.typ,
+		"description": p.desc,
+		"enum":        p.enum,
+	}
+}
+
+func schema(required []string, props ...propItem) json.RawMessage {
 	properties := map[string]any{}
 	for _, item := range props {
-		properties[item.name] = map[string]any{
-			"type":        item.typ,
-			"description": item.desc,
-		}
+		name, entry := item.schemaEntry()
+		properties[name] = entry
 	}
 	obj := map[string]any{
 		"type":       "object",

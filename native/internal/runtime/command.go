@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,12 +18,14 @@ import (
 const (
 	maxReturnBytes = 10_240
 	maxOutputBytes = 1_000_000
+	maxDoneTasks   = 20
 )
 
 // Task is one run_command process.
 type Task struct {
 	ID      string
 	Command string
+	seq     int
 
 	mu         sync.Mutex
 	Status     string
@@ -76,6 +79,13 @@ func RunCommand(rt *Runtime, session *Session, command string, daemon bool, wait
 	step := rt.NextStep(session)
 	taskID := fmt.Sprintf("%s/task-%d", session.ID, step)
 	cmd := shellCommand(command)
+	if rt.SandboxActive() {
+		wrapped, sErr := wrapSandboxCommand(cmd, workspace, rt.auditDeniedPaths())
+		if sErr != nil {
+			return "", toolerr.Newf("run_command sandbox failed: %s", sErr.Error())
+		}
+		cmd = wrapped
+	}
 	cmd.Dir = workspace
 	cmd.Env = commandEnv(workspace)
 	setSysProcAttr(cmd)
@@ -86,6 +96,7 @@ func RunCommand(rt *Runtime, session *Session, command string, daemon bool, wait
 	task := &Task{
 		ID:       taskID,
 		Command:  command,
+		seq:      step,
 		Status:   "RUNNING",
 		ExitCode: 0,
 		done:     make(chan struct{}),
@@ -126,7 +137,8 @@ func ManageTask(rt *Runtime, session *Session, action, taskID string, data *stri
 		var rows []string
 		for _, task := range session.tasks {
 			status, _, _ := task.snapshot()
-			rows = append(rows, fmt.Sprintf("%s %s %s", task.ID, status, task.Command))
+			cmdLine := strings.Join(strings.Fields(task.Command), " ")
+			rows = append(rows, fmt.Sprintf("%s %s %s", task.ID, status, clip(cmdLine, 200)))
 		}
 		rt.mu.Unlock()
 		if len(rows) == 0 {
@@ -171,7 +183,7 @@ func ManageTask(rt *Runtime, session *Session, action, taskID string, data *stri
 	}
 }
 
-// KillAll stops every command this runtime started.
+// KillAll stops every command this runtime started and invokes registered close hooks.
 func (rt *Runtime) KillAll() int {
 	rt.mu.Lock()
 	var tasks []*Task
@@ -180,12 +192,17 @@ func (rt *Runtime) KillAll() int {
 			tasks = append(tasks, task)
 		}
 	}
+	closers := make([]func(), len(rt.closers))
+	copy(closers, rt.closers)
 	rt.mu.Unlock()
 	n := 0
 	for _, task := range tasks {
 		if task.kill() {
 			n++
 		}
+	}
+	for _, fn := range closers {
+		fn()
 	}
 	return n
 }
@@ -194,6 +211,45 @@ func (rt *Runtime) remember(session *Session, task *Task) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	session.tasks[task.ID] = task
+	rt.pruneDoneTasksLocked(session)
+}
+
+func (rt *Runtime) pruneSessionTasks(sessionID string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	session := rt.sessions[sessionID]
+	if session == nil {
+		return
+	}
+	rt.pruneDoneTasksLocked(session)
+}
+
+func (rt *Runtime) pruneDoneTasksLocked(session *Session) {
+	var finished []*Task
+	for _, item := range session.tasks {
+		if !item.finished() {
+			continue
+		}
+		item.mu.Lock()
+		running := item.Status == "RUNNING"
+		item.mu.Unlock()
+		if !running {
+			finished = append(finished, item)
+		}
+	}
+	if len(finished) <= maxDoneTasks {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		if finished[i].seq != finished[j].seq {
+			return finished[i].seq < finished[j].seq
+		}
+		return finished[i].ID < finished[j].ID
+	})
+	drop := len(finished) - maxDoneTasks
+	for _, item := range finished[:drop] {
+		delete(session.tasks, item.ID)
+	}
 }
 
 func (rt *Runtime) forget(session *Session, taskID string) {
@@ -254,6 +310,7 @@ func (t *Task) wait(rt *Runtime, sessionID string) {
 		}
 	}
 	t.once.Do(func() { close(t.done) })
+	rt.pruneSessionTasks(sessionID)
 }
 
 func (t *Task) kill() bool {
@@ -298,6 +355,9 @@ func waitDone(task *Task, ms int) bool {
 func approveCommand(rt *Runtime, session *Session, command string, confirm bool) error {
 	required, where := rt.WebApproval()
 	if !required {
+		if rt.SandboxActive() {
+			return nil
+		}
 		return guard.Refuse(command, confirm, rt.Workspace)
 	}
 	reason := guard.DestructiveReason(command, rt.Workspace)
@@ -352,13 +412,21 @@ func commandEnv(workspace string) []string {
 		"COLUMNS":   "80",
 		"LINES":     "24",
 	}
+	currentPath := ""
 	var out []string
 	for _, kv := range os.Environ() {
-		key, _, _ := strings.Cut(kv, "=")
+		key, val, _ := strings.Cut(kv, "=")
+		if key == "PATH" {
+			currentPath = val
+			continue
+		}
 		if _, skip := overrides[key]; skip {
 			continue
 		}
 		out = append(out, kv)
+	}
+	if merged := mergeEnvPath(currentPath); merged != "" {
+		out = append(out, "PATH="+merged)
 	}
 	for _, key := range []string{"PWD", "TERM", "PAGER", "GIT_PAGER", "COLUMNS", "LINES"} {
 		out = append(out, key+"="+overrides[key])

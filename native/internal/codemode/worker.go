@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var sendMu sync.Mutex
+
 // RunWorker is the isolated subprocess. It has no access to the server's memory.
 func RunWorker() {
 	in := bufio.NewReader(os.Stdin)
@@ -22,6 +24,10 @@ func RunWorker() {
 		return
 	}
 	code, _ := init["code"].(string)
+	toolTimeout := 65 * time.Second
+	if raw, ok := init["tool_timeout_ms"].(float64); ok && raw > 0 {
+		toolTimeout = time.Duration(raw) * time.Millisecond
+	}
 	replies := make(chan map[string]any, 8)
 	go func() {
 		for {
@@ -44,6 +50,8 @@ func RunWorker() {
 		id := next
 		send(map[string]any{"type": "call", "id": id, "name": name, "args": args})
 		mu.Unlock()
+		timer := time.NewTimer(toolTimeout)
+		defer timer.Stop()
 		select {
 		case msg, ok := <-replies:
 			if !ok {
@@ -55,7 +63,7 @@ func RunWorker() {
 			text, _ := msg["text"].(string)
 			isErr, _ := msg["isError"].(bool)
 			return map[string]any{"text": text, "isError": isErr}, nil
-		case <-time.After(30 * time.Second):
+		case <-timer.C:
 			return nil, fmt.Errorf("tool call timed out")
 		}
 	}, func(line string) {
@@ -69,6 +77,11 @@ func RunWorker() {
 }
 
 func send(payload map[string]any) {
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	sendMu.Lock()
+	defer sendMu.Unlock()
 	_, _ = os.Stdout.Write(append(raw, '\n'))
 }

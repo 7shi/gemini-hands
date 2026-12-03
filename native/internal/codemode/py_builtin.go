@@ -577,10 +577,10 @@ func bRound(args []*value, _ map[string]*value) (*value, error) {
 	if err := need(args, 1, "round"); err != nil {
 		return nil, err
 	}
-	f, ok := num(args[0])
-	if !ok {
+	if !isNum(args[0]) {
 		return nil, py("TypeError", "type does not define __round__")
 	}
+	f, isFloat := num(args[0])
 	nd := 0
 	toInt := len(args) < 2 || args[1].k == vNone
 	if !toInt {
@@ -590,28 +590,71 @@ func bRound(args []*value, _ map[string]*value) (*value, error) {
 		}
 		nd = int(n)
 	}
-	p := math.Pow(10, float64(nd))
-	scaled := f * p
-	floor := math.Floor(scaled)
-	diff := scaled - floor
-	var rounded float64
-	switch {
-	case diff > 0.5:
-		rounded = floor + 1
-	case diff < 0.5:
-		rounded = floor
-	default:
-		if int64(floor)%2 == 0 {
-			rounded = floor
-		} else {
-			rounded = floor + 1
+	if !isFloat {
+		n := int64(f)
+		if toInt || nd >= 0 {
+			return intVal(n), nil
 		}
+		return intVal(roundIntNeg(n, -nd)), nil
 	}
-	out := rounded / p
+	var scaled, out float64
+	if nd < 0 {
+		step := math.Pow10(-nd)
+		scaled = f / step
+		rounded := roundHalfEven(scaled)
+		out = rounded * step
+	} else {
+		p := math.Pow10(nd)
+		scaled = f * p
+		rounded := roundHalfEven(scaled)
+		out = rounded / p
+	}
 	if toInt {
-		return intVal(int64(out)), nil
+		return intVal(int64(math.Round(out))), nil
 	}
 	return floatVal(out), nil
+}
+
+func roundHalfEven(scaled float64) float64 {
+	floor := math.Floor(scaled)
+	diff := scaled - floor
+	switch {
+	case diff > 0.5:
+		return floor + 1
+	case diff < 0.5:
+		return floor
+	default:
+		if int64(floor)%2 == 0 {
+			return floor
+		}
+		return floor + 1
+	}
+}
+
+func roundIntNeg(n int64, k int) int64 {
+	if k <= 0 {
+		return n
+	}
+	if k > 18 {
+		return 0
+	}
+	div := int64(1)
+	for i := 0; i < k; i++ {
+		div *= 10
+	}
+	q := n / div
+	r := n % div
+	if r < 0 {
+		r = -r
+	}
+	if r*2 > div || (r*2 == div && q%2 != 0) {
+		if n >= 0 {
+			q++
+		} else {
+			q--
+		}
+	}
+	return q * div
 }
 
 func bSlice(args []*value, _ map[string]*value) (*value, error) {
@@ -757,11 +800,10 @@ func bPrint(log func(string)) func([]*value, map[string]*value) (*value, error) 
 func bSleep(args []*value, _ map[string]*value) (*value, error) {
 	sec := 0.0
 	if len(args) > 0 {
-		f, ok := num(args[0])
-		if !ok {
+		if !isNum(args[0]) {
 			return nil, py("TypeError", "sleep() argument must be a number")
 		}
-		sec = f
+		sec, _ = num(args[0])
 	}
 	return &value{k: vCoro, coro: func() (*value, error) {
 		if sec > 0 {

@@ -28,11 +28,12 @@ const (
 	// MaxSkills is the most skills kept in the index.
 	MaxSkills = 200
 	// InstructionBudget is the UTF-8 byte cap for the whole initialize text.
-	InstructionBudget = 8192
-	nameLimit         = 64
-	descriptionLimit  = 160
-	frontmatterBytes  = 8192
-	noDescription     = "(no description)"
+	InstructionBudget  = 8192
+	maxSkillsJSONBytes = 56 * 1024
+	nameLimit          = 64
+	descriptionLimit   = 160
+	frontmatterBytes   = 8192
+	noDescription      = "(no description)"
 )
 
 var (
@@ -65,8 +66,48 @@ type Index struct {
 	stamp       string
 }
 
-// JSON encodes the index without HTML escaping and without the cache stamp.
+// JSON encodes the index without HTML escaping and without the cache stamp,
+// keeping the payload within maxSkillsJSONBytes by moving trailing entries into Omitted.
 func (idx Index) JSON() (string, error) {
+	return idx.jsonWithin(maxSkillsJSONBytes)
+}
+
+func (idx Index) jsonWithin(limit int) (string, error) {
+	out, err := encodeIndex(idx)
+	if err != nil {
+		return "", err
+	}
+	if len(out) <= limit || len(idx.Skills) == 0 {
+		return out, nil
+	}
+	lo, hi := 0, len(idx.Skills)
+	best := ""
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		trimmed := idx
+		trimmed.Skills = idx.Skills[:mid]
+		trimmed.Omitted = idx.Omitted + (len(idx.Skills) - mid)
+		cand, cErr := encodeIndex(trimmed)
+		if cErr != nil {
+			return "", cErr
+		}
+		if len(cand) <= limit {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best != "" {
+		return best, nil
+	}
+	trimmed := idx
+	trimmed.Skills = []Skill{}
+	trimmed.Omitted = idx.Omitted + len(idx.Skills)
+	return encodeIndex(trimmed)
+}
+
+func encodeIndex(idx Index) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -107,7 +148,7 @@ func render(static, workspace string, index Index, budget int) string {
 		}
 	}
 	base := strings.Join(chunks, "")
-	if len(index.Skills) == 0 {
+	if len(index.Skills) == 0 && index.Omitted == 0 {
 		return base
 	}
 	header := "\nSkills:\n"
@@ -119,7 +160,7 @@ func render(static, workspace string, index Index, budget int) string {
 	fits := func(text string) bool { return len(text) <= budget }
 	var shown []string
 	for i, line := range lines {
-		rest := len(lines) - i - 1
+		rest := len(lines) - i - 1 + index.Omitted
 		tail := ""
 		if rest > 0 {
 			tail = overflow(rest)
@@ -128,7 +169,20 @@ func render(static, workspace string, index Index, budget int) string {
 			shown = append(shown, line)
 			continue
 		}
-		note := overflow(len(lines) - i)
+		note := overflow(len(lines) - i + index.Omitted)
+		if fits(prefix + strings.Join(shown, "") + note) {
+			return prefix + strings.Join(shown, "") + note
+		}
+		if fits(base + strings.Join(shown, "") + note) {
+			return base + strings.Join(shown, "") + note
+		}
+		if fits(base + note) {
+			return base + note
+		}
+		return base
+	}
+	if index.Omitted > 0 {
+		note := overflow(index.Omitted)
 		if fits(prefix + strings.Join(shown, "") + note) {
 			return prefix + strings.Join(shown, "") + note
 		}

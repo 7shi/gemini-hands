@@ -123,14 +123,16 @@ func ReadFile(path string, startLine, endLine, byteOffset *int) (string, error) 
 			offset = len(encoded)
 		}
 		encoded = encoded[offset:]
-		body = decodeReplace(encoded)
 	}
 	truncated := false
-	rawBody := []byte(body)
-	if len(rawBody) > MaxBytes {
-		rawBody = trimUTF8(rawBody, MaxBytes)
-		body = decodeReplace(rawBody)
+	nextOffset := 0
+	if len(encoded) > MaxBytes {
+		trimmed := trimUTF8(encoded, MaxBytes)
+		nextOffset = offset + len(trimmed)
+		body = decodeReplace(trimmed)
 		truncated = true
+	} else if offset > 0 {
+		body = decodeReplace(encoded)
 	}
 	var header string
 	if len(chosen) > 0 {
@@ -139,8 +141,14 @@ func ReadFile(path string, startLine, endLine, byteOffset *int) (string, error) 
 	} else {
 		header = fmt.Sprintf("0 lines from %s (%d total)", path, len(lines))
 	}
-	if limited || truncated {
-		header += ". Truncated; call read_file again with StartLine or ByteOffset to continue."
+	nextLine := firstLine + len(chosen)
+	switch {
+	case truncated && limited:
+		header += fmt.Sprintf(". Truncated; call read_file again with ByteOffset %d (or StartLine %d) to continue.", nextOffset, nextLine)
+	case truncated:
+		header += fmt.Sprintf(". Truncated; call read_file again with ByteOffset %d to continue.", nextOffset)
+	case limited:
+		header += fmt.Sprintf(". Truncated; call read_file again with StartLine %d to continue.", nextLine)
 	}
 	return header + "\n" + body, nil
 }
