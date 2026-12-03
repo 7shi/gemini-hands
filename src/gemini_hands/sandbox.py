@@ -9,7 +9,9 @@ The bubblewrap profile is intentionally the same shape as the Go server:
 ``--ro-bind / /`` (the disk stays readable), no ``--unshare-net`` (the network
 stays open), a private ``/tmp``, and a writable bind of the workspace. Writes
 outside that workspace fail with a read-only filesystem error. Sensitive
-credential roots and the audit log are masked.
+credential roots other than ``~/.ssh``, and the audit log, are masked.
+``~/.ssh`` stays readable so SSH Host aliases and private keys work, and
+writes to it are still denied. The model can read SSH private keys.
 """
 
 from __future__ import annotations
@@ -101,16 +103,19 @@ def wrap_sandbox_command(argv: list[str], workspace: str, extra_denied: list[str
         binary = usable_bwrap_path()
         if not binary:
             return list(argv)
-        deny = [str(path) for path in _sensitive_roots()]
+        ssh, deny = partition_sandbox_paths([str(path) for path in _sensitive_roots()])
         deny.extend(extra_denied)
-        masks = collect_bwrap_masks(workspace, deny)
+        # Read-only ~/.ssh first, then full masks, so an audit file inside
+        # ~/.ssh stays hidden and other credential directories stay masked.
+        masks = collect_bwrap_readonly(workspace, ssh)
+        masks.extend(collect_bwrap_masks(workspace, deny))
         return [binary, *build_bwrap_args(workspace, masks, argv[0], argv[1:])]
     if sys.platform == "darwin":
         if not _seatbelt_ready():
             return list(argv)
-        deny = _seatbelt_sensitive_paths()
+        ssh, deny = partition_sandbox_paths(_seatbelt_sensitive_paths())
         deny.extend(extra_denied)
-        profile = seatbelt_profile(workspace, default_temp_dirs(), deny)
+        profile = seatbelt_profile(workspace, default_temp_dirs(), deny, ssh)
         return [SANDBOX_EXEC, "-p", profile, *argv]
     return list(argv)
 
@@ -156,6 +161,8 @@ def build_bwrap_args(workspace: str, masks: list[tuple[str, str]], cmd_path: str
     for path, kind in masks:
         if kind == "dir":
             args.extend(["--tmpfs", path])
+        elif kind == "ro":
+            args.extend(["--ro-bind", path, path])
         else:
             args.extend(["--ro-bind", "/dev/null", path])
     args.append("--")
@@ -178,8 +185,18 @@ def default_temp_dirs() -> list[str]:
     return out
 
 
-def seatbelt_profile(workspace: str, temp_dirs: list[str], deny_paths: list[str]) -> str:
-    """Seatbelt profile: writes only inside the workspace and temp dirs, credentials unreadable."""
+def seatbelt_profile(
+    workspace: str,
+    temp_dirs: list[str],
+    deny_paths: list[str],
+    read_only_paths: list[str] | None = None,
+) -> str:
+    """Seatbelt profile: writes only inside the workspace and temp dirs.
+
+    ``deny_paths`` cannot be read or written. ``read_only_paths`` (``~/.ssh``)
+    stay readable so SSH Host aliases and keys work, and writes to them are
+    still denied. The model can therefore read SSH private keys.
+    """
     ws = _canonical(workspace)
     lines = [
         "(version 1)",
@@ -210,32 +227,123 @@ def seatbelt_profile(workspace: str, temp_dirs: list[str], deny_paths: list[str]
     lines.append(f'(deny file-write-unlink (literal "{_sbpl(ws)}"))')
     lines.append('(deny file-read* file-write* (regex #"^/dev/r?disk"))')
 
-    deny_list: list[str] = []
-    seen_deny: set[str] = set()
+    _append_seatbelt_deny(
+        lines,
+        "file-read* file-write*",
+        _expand_sandbox_paths(deny_paths, workspace, skip_ancestors=False),
+    )
+    # Last matching rule wins. This write deny comes after the workspace
+    # write allow, so ~/.ssh stays read-only even when it sits inside the
+    # workspace. It does not deny file-read*.
+    _append_seatbelt_deny(
+        lines,
+        "file-write*",
+        _expand_sandbox_paths(read_only_paths or [], workspace, skip_ancestors=True),
+    )
+    return "\n".join(lines) + "\n"
 
-    def add_deny(path: str) -> None:
-        text = path.strip()
-        if not text:
+
+def partition_sandbox_paths(paths: list[str]) -> tuple[list[str], list[str]]:
+    """Split paths into ``~/.ssh`` (read-only) and everything else (fully masked).
+
+    ``~/.ssh`` stays on the command-guard sensitive list. Only the sandbox
+    read deny changes: the directory can be read, and writes are still denied.
+    """
+    ssh: list[str] = []
+    other: list[str] = []
+    for path in paths:
+        if _is_ssh_read_only_path(path):
+            ssh.append(path)
+        else:
+            other.append(path)
+    return ssh, other
+
+
+def collect_bwrap_readonly(workspace: str, paths: list[str]) -> list[tuple[str, str]]:
+    """Return ``(path, "ro")`` binds. Skip missing paths, ``/``, and ancestors of the workspace.
+
+    A read-only bind keeps SSH config, known_hosts, and private keys visible.
+    Writes fail. The model can read SSH private keys.
+    """
+    out: list[tuple[str, str]] = []
+    for cand in _expand_sandbox_paths(paths, workspace, skip_ancestors=True):
+        try:
+            if not os.path.exists(cand):
+                continue
+        except OSError:
+            continue
+        out.append((cand, "ro"))
+    return out
+
+
+def _append_seatbelt_deny(lines: list[str], operations: str, paths: list[str]) -> None:
+    if not paths:
+        return
+    lines.append(f"(deny {operations}")
+    last = len(paths) - 1
+    for index, path in enumerate(paths):
+        suffix = ")" if index == last else ""
+        lines.append(f'    (subpath "{_sbpl(path)}"){suffix}')
+
+
+def _expand_sandbox_paths(paths: list[str], workspace: str, *, skip_ancestors: bool) -> list[str]:
+    """Clean and canonical forms. Optionally skip strict ancestors of ``workspace``."""
+    ws = _canonical(workspace)
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(cand: str) -> None:
+        if not cand or cand == "/" or cand in seen:
             return
+        if skip_ancestors and _is_within(ws, cand):
+            return
+        seen.add(cand)
+        out.append(cand)
+
+    for raw in paths:
+        text = raw.strip()
+        if not text:
+            continue
         clean = _clean(text)
         if not clean or clean == "/":
-            return
-        if clean not in seen_deny:
-            seen_deny.add(clean)
-            deny_list.append(clean)
-        canon = _canonical(clean)
-        if canon and canon != "/" and canon not in seen_deny:
-            seen_deny.add(canon)
-            deny_list.append(canon)
+            continue
+        add(clean)
+        add(_canonical(clean))
+    return out
 
-    for path in deny_paths:
-        add_deny(path)
-    if deny_list:
-        lines.append("(deny file-read* file-write*")
-        for index, path in enumerate(deny_list):
-            suffix = ")" if index == len(deny_list) - 1 else ""
-            lines.append(f'    (subpath "{_sbpl(path)}"){suffix}')
-    return "\n".join(lines) + "\n"
+
+def _ssh_path_keys() -> set[str]:
+    home = Path.home()
+    ssh = home / ".ssh"
+    keys: set[str] = set()
+
+    def add(text: str) -> None:
+        if text and text != "/":
+            keys.add(text)
+
+    add(_clean(str(ssh)))
+    add(_canonical(str(ssh)))
+    try:
+        resolved = os.path.realpath(ssh)
+    except OSError:
+        resolved = ""
+    if resolved:
+        add(_clean(resolved))
+        add(_canonical(resolved))
+    return keys
+
+
+def _is_ssh_read_only_path(path: str) -> bool:
+    keys = _ssh_path_keys()
+    if not keys:
+        return False
+    if _clean(path) in keys or _canonical(path) in keys:
+        return True
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    return bool(resolved) and (_clean(resolved) in keys or _canonical(resolved) in keys)
 
 
 def _seatbelt_ready() -> bool:

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,9 +20,16 @@ from mcp.server.mcpserver.exceptions import ToolError
 from gemini_hands import commands, sandbox
 from gemini_hands.code_mode import MAX_ERROR_BYTES, MAX_LOG_TOTAL_BYTES, MAX_RESULT_BYTES
 from gemini_hands.files import MAX_BYTES, MAX_LINES, read_file
+from gemini_hands.guard import _SENSITIVE_HOME_REL, destructive_reason, is_sensitive_path
 from gemini_hands.i18n import t
 from gemini_hands.runtime import MAX_AUDIT_FILE_BYTES, Runtime, _clip
-from gemini_hands.sandbox import build_bwrap_args, collect_bwrap_masks, seatbelt_profile
+from gemini_hands.sandbox import (
+    build_bwrap_args,
+    collect_bwrap_masks,
+    collect_bwrap_readonly,
+    partition_sandbox_paths,
+    seatbelt_profile,
+)
 from gemini_hands.shell_path import extract_marked_path, is_minimal_system_path, merge_paths
 from gemini_hands.skills import MAX_SKILLS_JSON_BYTES, CapabilityIndex, Skill
 from gemini_hands.startup import (
@@ -81,12 +91,211 @@ class SandboxShapeTests(unittest.TestCase):
         self.assertEqual(args[bind_at + 1], canonical)
 
     def test_seatbelt_profile_denies_writes_and_keeps_credentials_last(self) -> None:
-        profile = seatbelt_profile("/work/demo", ["/tmp"], ["/home/me/.ssh"])
+        profile = seatbelt_profile(
+            "/work/demo",
+            ["/tmp"],
+            ["/home/me/.gnupg", "/home/me/Library/Keychains"],
+            ["/home/me/.ssh"],
+        )
         self.assertIn("(deny file-write*)", profile)
         self.assertIn('(subpath "/work/demo")', profile)
         self.assertIn("(deny file-read* file-write*", profile)
-        self.assertIn(".ssh", profile)
+        self.assertIn(".gnupg", profile)
+        self.assertIn("Keychains", profile)
         self.assertNotIn("\n", profile.split("(version 1)", 1)[0])
+        allow_at = profile.index("(allow file-write*")
+        ssh_at = profile.index("/home/me/.ssh")
+        self.assertLess(allow_at, ssh_at)
+        ssh_rule = _deny_rule_before(profile, "/home/me/.ssh")
+        self.assertTrue(ssh_rule.startswith("(deny file-write*"))
+        self.assertFalse(ssh_rule.startswith("(deny file-read*"))
+        gnupg_rule = _deny_rule_before(profile, "/home/me/.gnupg")
+        self.assertTrue(gnupg_rule.startswith("(deny file-read* file-write*"))
+        read_block = profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
+        self.assertNotIn(".ssh", read_block)
+
+    def test_seatbelt_skips_ssh_when_it_is_an_ancestor_of_the_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            ssh = Path(base) / ".ssh"
+            workspace = ssh / "proj"
+            workspace.mkdir(parents=True)
+            profile = seatbelt_profile(str(workspace), [], [], [str(ssh)])
+            self.assertNotIn(f'(subpath "{ssh.resolve()}")', profile)
+
+    def test_bwrap_ssh_is_readable_and_other_credentials_stay_masked(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            home = root / "home"
+            workspace = home
+            ssh = home / ".ssh"
+            gnupg = home / ".gnupg"
+            keys = root / "real-keys"
+            workspace.mkdir()
+            keys.mkdir()
+            gnupg.mkdir()
+            ssh.symlink_to(keys)
+            (keys / "config").write_text("Host 6000D\n", encoding="utf-8")
+            (keys / "id_rsa").write_text("PRIVATE-KEY\n", encoding="utf-8")
+            (keys / "known_hosts").write_text("known\n", encoding="utf-8")
+            (gnupg / "secret").write_text("SECRET_GPG\n", encoding="utf-8")
+            # The audit file lives on the symlink target so the read-only bind
+            # would expose it unless the file mask is applied afterwards.
+            audit = keys / "audit.jsonl"
+            audit.write_text("AUDIT_SECRET\n", encoding="utf-8")
+            self._use_home(home)
+            ssh_paths, masked = partition_sandbox_paths([
+                str(ssh),
+                str(keys),
+                str(gnupg),
+                str(home / ".aws"),
+                str(audit),
+            ])
+            self.assertIn(str(ssh), ssh_paths)
+            self.assertTrue(any(Path(path).resolve() == keys.resolve() for path in ssh_paths))
+            self.assertIn(str(gnupg), masked)
+            self.assertIn(str(audit), masked)
+            self.assertNotIn(str(gnupg), ssh_paths)
+            ro = collect_bwrap_readonly(str(workspace), ssh_paths)
+            full = collect_bwrap_masks(str(workspace), masked)
+            args = build_bwrap_args(str(workspace), [*ro, *full], "/bin/sh", ["-c", "true"])
+            joined = "\0".join(args)
+            ssh_real = str(keys.resolve())
+            link = str(ssh.resolve())
+            self.assertIn("\0".join(["--ro-bind", ssh_real, ssh_real]), joined)
+            self.assertNotIn("\0".join(["--tmpfs", ssh_real]), joined)
+            self.assertNotIn("\0".join(["--tmpfs", link]), joined)
+            self.assertIn("\0".join(["--tmpfs", str(gnupg.resolve())]), joined)
+            self.assertIn("\0".join(["--ro-bind", "/dev/null", str(audit.resolve())]), joined)
+            ro_at = args.index(ssh_real)
+            audit_at = args.index(str(audit.resolve()))
+            self.assertLess(ro_at, audit_at)
+            bind_at = args.index("--bind")
+            self.assertLess(bind_at, ro_at)
+
+    def test_ssh_stays_on_the_command_guard(self) -> None:
+        self.assertIn(".ssh", _SENSITIVE_HOME_REL)
+        home = Path.home()
+        self.assertTrue(is_sensitive_path(home / ".ssh" / "id_rsa"))
+        self.assertIsNotNone(destructive_reason("cat ~/.ssh/id_rsa"))
+        self.assertIsNotNone(destructive_reason("echo key >>~/.ssh/authorized_keys"))
+        self.assertIsNotNone(destructive_reason("cat ~/.gnupg/secring.gpg"))
+
+    def test_wrap_keeps_ssh_readable_on_this_platform(self) -> None:
+        if os.environ.get("GEMINI_HANDS_NO_SANDBOX") == "1":
+            self.skipTest("sandbox disabled by the environment")
+        with tempfile.TemporaryDirectory() as base:
+            home = Path(base) / "home"
+            ssh = home / ".ssh"
+            gnupg = home / ".gnupg"
+            ssh.mkdir(parents=True)
+            gnupg.mkdir()
+            (ssh / "config").write_text("Host 6000D\n", encoding="utf-8")
+            (gnupg / "secret").write_text("SECRET_GPG\n", encoding="utf-8")
+            self._use_home(home)
+            if sys.platform == "linux":
+                with mock.patch("gemini_hands.sandbox.usable_bwrap_path", return_value="/usr/bin/bwrap"):
+                    argv = sandbox.wrap_sandbox_command(["/bin/sh", "-c", "true"], str(home), [])
+                joined = "\0".join(argv)
+                ssh_path = str(ssh.resolve())
+                gnupg_path = str(gnupg.resolve())
+                self.assertIn("\0".join(["--ro-bind", ssh_path, ssh_path]), joined)
+                self.assertNotIn("\0".join(["--tmpfs", ssh_path]), joined)
+                self.assertIn("\0".join(["--tmpfs", gnupg_path]), joined)
+            elif sys.platform == "darwin":
+                with mock.patch("gemini_hands.sandbox._seatbelt_ready", return_value=True):
+                    argv = sandbox.wrap_sandbox_command(["/bin/sh", "-c", "true"], str(home), [])
+                profile = argv[2]
+                ssh_rule = _deny_rule_before(profile, str(ssh.resolve()))
+                self.assertTrue(ssh_rule.startswith("(deny file-write*"))
+                self.assertFalse(ssh_rule.startswith("(deny file-read*"))
+                gnupg_rule = _deny_rule_before(profile, str(gnupg.resolve()))
+                self.assertTrue(gnupg_rule.startswith("(deny file-read* file-write*"))
+            else:
+                argv = sandbox.wrap_sandbox_command(["/bin/sh", "-c", "true"], str(home), [])
+                self.assertEqual(argv, ["/bin/sh", "-c", "true"])
+
+    def test_bwrap_can_read_ssh_and_still_denies_writes(self) -> None:
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap unavailable")
+        sandbox.clear_probe_cache()
+        self.addCleanup(sandbox.clear_probe_cache)
+        if not sandbox.usable_bwrap_path():
+            self.skipTest("bwrap probe failed")
+        with tempfile.TemporaryDirectory() as base:
+            home = Path(base) / "home"
+            ssh = home / ".ssh"
+            gnupg = home / ".gnupg"
+            ssh.mkdir(parents=True, mode=0o700)
+            gnupg.mkdir(mode=0o700)
+            config = ssh / "config"
+            key = ssh / "id_rsa"
+            known = ssh / "known_hosts"
+            config.write_text("Host 6000D\n  HostName 127.0.0.1\n  User tester\n", encoding="utf-8")
+            key.write_text("PRIVATE-KEY\n", encoding="utf-8")
+            known.write_text("known\n", encoding="utf-8")
+            (gnupg / "secret").write_text("SECRET_GPG\n", encoding="utf-8")
+            os.chmod(config, 0o600)
+            os.chmod(key, 0o600)
+            self._use_home(home)
+            script = "\n".join([
+                f"cat { _sh(config) }",
+                "echo ---KEY---",
+                f"cat { _sh(key) }",
+                "echo ---KNOWN---",
+                f"cat { _sh(known) }",
+                "echo ---GPG---",
+                f"cat { _sh(gnupg / 'secret') } || echo GPG_HIDDEN",
+                "echo ---SSH---",
+                f"ssh -G -F { _sh(config) } 6000D || true",
+                "echo ---WRITE---",
+                f"echo hack >> { _sh(config) } && echo WRITE_OK || echo WRITE_FAIL",
+                f"echo new > { _sh(ssh / 'evil') } && echo CREATE_OK || echo CREATE_FAIL",
+                f"echo note > { _sh(home / 'note.txt') } && echo WS_OK || echo WS_FAIL",
+            ])
+            argv = sandbox.wrap_sandbox_command(["/bin/sh", "-c", script], str(home), [])
+            completed = subprocess.run(
+                argv,
+                cwd=home,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            output = completed.stdout + completed.stderr
+            self.assertIn("Host 6000D", output)
+            self.assertIn("PRIVATE-KEY", output)
+            self.assertIn("known", output)
+            self.assertIn("hostname 127.0.0.1", output)
+            self.assertIn("GPG_HIDDEN", output)
+            self.assertNotIn("SECRET_GPG", output)
+            self.assertIn("WRITE_FAIL", output)
+            self.assertIn("CREATE_FAIL", output)
+            self.assertIn("WS_OK", output)
+            self.assertEqual(config.read_text(encoding="utf-8"), "Host 6000D\n  HostName 127.0.0.1\n  User tester\n")
+            self.assertFalse((ssh / "evil").exists())
+            self.assertEqual((home / "note.txt").read_text(encoding="utf-8"), "note\n")
+
+    def _use_home(self, home: Path) -> None:
+        old_home = os.environ.get("HOME")
+        old_hands = os.environ.pop("GEMINI_HANDS_HOME", None)
+        old_space = os.environ.pop("GEMINI_SPACE_HOME", None)
+        os.environ["HOME"] = str(home)
+
+        def restore() -> None:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_hands is None:
+                os.environ.pop("GEMINI_HANDS_HOME", None)
+            else:
+                os.environ["GEMINI_HANDS_HOME"] = old_hands
+            if old_space is None:
+                os.environ.pop("GEMINI_SPACE_HOME", None)
+            else:
+                os.environ["GEMINI_SPACE_HOME"] = old_space
+
+        self.addCleanup(restore)
 
     def test_env_and_setter_degrade_to_none(self) -> None:
         with tempfile.TemporaryDirectory() as workspace:
@@ -392,6 +601,18 @@ class LiveBwrapTests(unittest.IsolatedAsyncioTestCase):
                 runtime, session, f"cat {secret}", False, 5000, False,
             )
             self.assertNotIn("SECRET_123", hidden)
+
+
+def _deny_rule_before(profile: str, needle: str) -> str:
+    index = profile.index(needle)
+    last = profile.rfind("(deny ", 0, index)
+    if last < 0:
+        raise AssertionError(f"no deny rule before {needle}")
+    return profile[last:]
+
+
+def _sh(path: Path) -> str:
+    return "'" + str(path).replace("'", "'\\''") + "'"
 
 
 def _remove_tree(path: Path) -> None:

@@ -59,8 +59,14 @@ func wrapSandboxCommand(cmd *exec.Cmd, workspace string, extraDenied []string) (
 	if bin == "" {
 		return cmd, nil
 	}
-	deny := append(guard.SensitiveRoots(), extraDenied...)
-	masks := collectBwrapMasks(workspace, deny, os.Stat)
+	ssh, deny := partitionSSH(guard.SensitiveRoots())
+	if len(extraDenied) > 0 {
+		deny = append(append([]string{}, deny...), extraDenied...)
+	}
+	// Read-only ~/.ssh first, then full masks, so an audit file inside
+	// ~/.ssh stays hidden and other credential directories stay masked.
+	readOnly := collectBwrapReadOnly(workspace, ssh, os.Stat)
+	masks := append(readOnly, collectBwrapMasks(workspace, deny, os.Stat)...)
 	var tail []string
 	if len(cmd.Args) > 1 {
 		tail = cmd.Args[1:]
