@@ -13,12 +13,13 @@ import (
 func TestBuildBwrapArgsOrderAndMasking(t *testing.T) {
 	base := Canonical(t.TempDir())
 	ws := filepath.Join(base, "ws")
+	vhome := filepath.Join(base, "vhome")
 	secretDir := filepath.Join(base, "secret-dir")
 	secretFile := filepath.Join(base, "secret-file")
 	auditFile := filepath.Join(ws, "audit.jsonl")
 	missingFile := filepath.Join(base, "does-not-exist")
 
-	for _, dir := range []string{ws, secretDir} {
+	for _, dir := range []string{ws, secretDir, filepath.Join(vhome, ".ssh")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +39,7 @@ func TestBuildBwrapArgsOrderAndMasking(t *testing.T) {
 		base, // ancestor of workspace must never be masked
 	}, os.Stat)
 
-	args := buildBwrapArgs(ws, masks, "/bin/sh", []string{"-c", "echo hi"})
+	args := buildBwrapArgs(ws, vhome, masks, "/bin/sh", []string{"-c", "echo hi"})
 	joined := strings.Join(args, "\x00")
 
 	requiredPrefix := []string{
@@ -48,6 +49,9 @@ func TestBuildBwrapArgsOrderAndMasking(t *testing.T) {
 		"--tmpfs", "/tmp",
 		"--setenv", "TMPDIR", "/tmp",
 		"--bind", ws, ws,
+		"--bind", vhome, vhome,
+		"--setenv", "HOME", vhome,
+		"--ro-bind", filepath.Join(vhome, ".ssh"), filepath.Join(vhome, ".ssh"),
 		"--chdir", ws,
 		"--die-with-parent",
 	}
@@ -82,13 +86,14 @@ func TestBuildBwrapArgsOrderAndMasking(t *testing.T) {
 	}
 }
 
-func TestBwrapSSHReadableOtherCredentialsMasked(t *testing.T) {
+func TestBwrapSSHConfigOnlyOtherCredentialsMasked(t *testing.T) {
 	base := Canonical(t.TempDir())
 	home := filepath.Join(base, "home")
 	keys := filepath.Join(base, "real-keys")
 	ssh := filepath.Join(home, ".ssh")
 	gnupg := filepath.Join(home, ".gnupg")
-	for _, dir := range []string{home, keys, gnupg} {
+	customRO := filepath.Join(home, ".myapp")
+	for _, dir := range []string{home, keys, gnupg, customRO} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -96,18 +101,20 @@ func TestBwrapSSHReadableOtherCredentialsMasked(t *testing.T) {
 	if err := os.Symlink(keys, ssh); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(keys, "config"), []byte("Host 6000D\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(keys, "id_rsa"), []byte("PRIVATE-KEY\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	audit := filepath.Join(keys, "audit.jsonl")
-	if err := os.WriteFile(audit, []byte("AUDIT_SECRET\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gnupg, "secret"), []byte("SECRET_GPG\n"), 0o600); err != nil {
-		t.Fatal(err)
+	cfg := filepath.Join(keys, "config")
+	known := filepath.Join(keys, "known_hosts")
+	privKey := filepath.Join(keys, "id_rsa")
+	audit := filepath.Join(customRO, "audit.jsonl")
+	for _, f := range []struct{ p, c string }{
+		{cfg, "Host 6000D\n"},
+		{known, "known\n"},
+		{privKey, "PRIVATE-KEY\n"},
+		{audit, "AUDIT_SECRET\n"},
+		{filepath.Join(gnupg, "secret"), "SECRET_GPG\n"},
+	} {
+		if err := os.WriteFile(f.p, []byte(f.c), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("GEMINI_HANDS_HOME", "")
@@ -116,83 +123,41 @@ func TestBwrapSSHReadableOtherCredentialsMasked(t *testing.T) {
 	if !guard.IsSensitive(filepath.Join(home, ".ssh", "id_rsa")) {
 		t.Fatal("command guard must still treat ~/.ssh as sensitive")
 	}
-	sshPaths, masked := partitionSSH([]string{ssh, keys, gnupg, filepath.Join(home, ".aws"), audit})
-	for _, p := range sshPaths {
-		if !isSSHReadOnlyPath(p) {
-			t.Fatalf("non-ssh path in read-only set: %s", p)
-		}
-	}
-	for _, p := range masked {
-		if isSSHReadOnlyPath(p) || filepath.Base(p) == ".ssh" {
-			t.Fatalf("ssh path still fully masked: %s", p)
-		}
-	}
-	var sawGnupg bool
-	for _, p := range masked {
-		if filepath.Base(p) == ".gnupg" {
-			sawGnupg = true
-		}
-	}
-	if !sawGnupg {
-		t.Fatalf("expected .gnupg to stay masked: %v", masked)
-	}
 
-	readOnly := collectBwrapReadOnly(home, sshPaths, os.Stat)
-	full := collectBwrapMasks(home, masked, os.Stat)
-	args := buildBwrapArgs(home, append(append([]bwrapMask{}, readOnly...), full...), "/bin/sh", []string{"-c", "true"})
+	var masks []bwrapMask
+	masks = append(masks, collectBwrapMasks(home, guard.SensitiveRoots(), os.Stat)...)
+	masks = append(masks, collectBwrapReadOnly(home, safeSSHFiles(home), os.Stat)...)
+	masks = append(masks, collectBwrapReadOnly(home, []string{customRO}, os.Stat)...)
+	masks = append(masks, collectBwrapMasks(home, []string{audit}, os.Stat)...)
+
+	args := buildBwrapArgs(home, "", masks, "/bin/sh", []string{"-c", "true"})
 	joined := strings.Join(args, "\x00")
 	keyDir := Canonical(keys)
-	if !strings.Contains(joined, "--ro-bind\x00"+keyDir+"\x00"+keyDir) {
-		t.Fatalf("ssh target should be a read-only bind: %q", args)
+	if !strings.Contains(joined, "--tmpfs\x00"+keyDir) {
+		t.Fatalf("ssh directory should be tmpfs-masked to hide private keys: %q", args)
 	}
-	if strings.Contains(joined, "--tmpfs\x00"+keyDir) || strings.Contains(joined, "--tmpfs\x00"+ssh) {
-		t.Fatalf("ssh should not be tmpfs-masked: %q", args)
+	if !strings.Contains(joined, "--ro-bind\x00"+Canonical(cfg)+"\x00"+Canonical(cfg)) {
+		t.Fatalf("ssh config should be mounted read-only: %q", args)
 	}
-	if !strings.Contains(joined, "--tmpfs\x00"+Canonical(gnupg)) {
-		t.Fatalf("gnupg should still be masked: %q", args)
+	if strings.Contains(joined, Canonical(privKey)) {
+		t.Fatalf("private key must never be bind-mounted readable: %q", args)
+	}
+	if !strings.Contains(joined, "--ro-bind\x00"+Canonical(customRO)+"\x00"+Canonical(customRO)) {
+		t.Fatalf("--sandbox-ro dir should be bind-mounted read-only: %q", args)
 	}
 	if !strings.Contains(joined, "--ro-bind\x00/dev/null\x00"+Canonical(audit)) {
-		t.Fatalf("audit file inside ssh should stay masked: %q", args)
+		t.Fatalf("audit file inside --sandbox-ro should stay masked: %q", args)
 	}
-	roAt := strings.Index(joined, "--ro-bind\x00"+keyDir+"\x00"+keyDir)
+	roAt := strings.Index(joined, "--ro-bind\x00"+Canonical(customRO))
 	auditAt := strings.Index(joined, "--ro-bind\x00/dev/null\x00"+Canonical(audit))
-	bindAt := strings.Index(joined, "--bind\x00"+home)
-	if bindAt < 0 || roAt < 0 || auditAt < 0 || bindAt > roAt || roAt > auditAt {
-		t.Fatalf("expected workspace bind, then ssh ro-bind, then audit mask; args=%q", args)
-	}
-}
-
-func TestPartitionSSHUsesSensitiveRoots(t *testing.T) {
-	home := Canonical(t.TempDir())
-	t.Setenv("HOME", home)
-	t.Setenv("GEMINI_HANDS_HOME", "")
-	t.Setenv("GEMINI_SPACE_HOME", "")
-	sshPaths, masked := partitionSSH(guard.SensitiveRoots())
-	if len(sshPaths) == 0 {
-		t.Fatal("expected ~/.ssh among read-only sandbox paths")
-	}
-	for _, p := range masked {
-		if filepath.Base(p) == ".ssh" || isSSHReadOnlyPath(p) {
-			t.Fatalf("ssh path left in the full mask list: %s", p)
-		}
-	}
-	found := false
-	for _, p := range masked {
-		if filepath.Base(p) == ".gnupg" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("expected .gnupg to stay masked: %v", masked)
-	}
-	if !guard.IsSensitive(filepath.Join(home, ".ssh", "id_rsa")) {
-		t.Fatal("removing the sandbox read deny must not remove the command-guard check")
+	if roAt < 0 || auditAt < roAt {
+		t.Fatalf("audit mask must come after --sandbox-ro; args=%q", args)
 	}
 }
 
 func TestBuildBwrapArgsWorkspaceUnderTmp(t *testing.T) {
 	ws := Canonical("/tmp/gemini-hands-ws")
-	args := buildBwrapArgs(ws, nil, "/bin/sh", []string{"-c", "pwd"})
+	args := buildBwrapArgs(ws, "", nil, "/bin/sh", []string{"-c", "pwd"})
 
 	tmpIdx := -1
 	bindIdx := -1

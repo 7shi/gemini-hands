@@ -72,16 +72,42 @@ func TestStdioMCPConfigJSON(t *testing.T) {
 		}
 	}
 
+	roRaw := stdioMCPConfigJSON(stdioStartupOptions{
+		Command:   "gemini-hands",
+		Workspace: "/work/demo",
+		SandboxRO: []string{"/opt/cfg", "/home/me/.npmrc"},
+	})
+	for _, want := range []string{"--sandbox-ro", "/opt/cfg", "/home/me/.npmrc"} {
+		if !strings.Contains(roRaw, want) {
+			t.Fatalf("expected %q in %s", want, roRaw)
+		}
+	}
+	if strings.Contains(stdioMCPConfigJSON(stdioStartupOptions{
+		Command:        "gemini-hands",
+		Workspace:      "/work/demo",
+		DisableSandbox: true,
+		SandboxRO:      []string{"/opt/cfg"},
+	}), "--sandbox-ro") {
+		t.Fatalf("--sandbox-ro should be omitted when --no-sandbox is set")
+	}
+
 	summary := formatStdioStartup(stdioStartupOptions{
 		Command:     "gemini-hands",
 		Workspace:   "/work/demo",
 		AuditPath:   "/tmp/audit.jsonl",
 		SandboxMode: "seatbelt",
+		SandboxRO:   []string{"/opt/cfg"},
 	})
-	for _, want := range []string{"Workspace: /work/demo", "Sandbox:   seatbelt", "Audit log: /tmp/audit.jsonl", `"mcpServers"`, `"gemini-hands"`, "--audit-log"} {
+	for _, want := range []string{"Workspace: /work/demo", "Sandbox:   seatbelt", "Sandbox RO: /opt/cfg", "Audit log: /tmp/audit.jsonl", `"mcpServers"`, `"gemini-hands"`, "--audit-log"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("missing %q in stdio startup summary:\n%s", want, summary)
 		}
+	}
+
+	t.Setenv("GEMINI_HANDS_SANDBOX_RO", strings.Join([]string{"/env/one", "/env/two"}, string(os.PathListSeparator)))
+	mergedRO := resolveSandboxRO([]string{"/flag/one"})
+	if len(mergedRO) != 3 || mergedRO[0] != "/env/one" || mergedRO[1] != "/env/two" || mergedRO[2] != "/flag/one" {
+		t.Fatalf("unexpected resolveSandboxRO: %#v", mergedRO)
 	}
 }
 

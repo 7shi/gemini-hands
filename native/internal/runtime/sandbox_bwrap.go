@@ -60,10 +60,9 @@ func collectBwrapMasks(workspace string, denyPaths []string, statFn func(string)
 	return out
 }
 
-// collectBwrapReadOnly returns read-only binds for paths that stay readable.
-// Missing paths, "/", and strict ancestors of the workspace are skipped.
-// ~/.ssh uses this so SSH config, known_hosts, and private keys can be read.
-// Writes fail. The model can read SSH private keys.
+// collectBwrapReadOnly returns read-only binds for paths that stay readable
+// (safe SSH config/known_hosts files and explicit --sandbox-ro paths).
+// Missing paths, "/", workspace itself, and strict ancestors of workspace are skipped.
 func collectBwrapReadOnly(workspace string, paths []string, statFn func(string) (os.FileInfo, error)) []bwrapMask {
 	if statFn == nil {
 		statFn = os.Stat
@@ -78,7 +77,7 @@ func collectBwrapReadOnly(workspace string, paths []string, statFn func(string) 
 	return out
 }
 
-func buildBwrapArgs(workspace string, masks []bwrapMask, cmdPath string, cmdArgs []string) []string {
+func buildBwrapArgs(workspace, sandboxHome string, masks []bwrapMask, cmdPath string, cmdArgs []string) []string {
 	ws := Canonical(workspace)
 	args := []string{
 		"--ro-bind", "/", "/",
@@ -87,9 +86,16 @@ func buildBwrapArgs(workspace string, masks []bwrapMask, cmdPath string, cmdArgs
 		"--tmpfs", "/tmp",
 		"--setenv", "TMPDIR", "/tmp",
 		"--bind", ws, ws,
-		"--chdir", ws,
-		"--die-with-parent",
 	}
+	if strings.TrimSpace(sandboxHome) != "" {
+		vhome := Canonical(sandboxHome)
+		args = append(args, "--bind", vhome, vhome, "--setenv", "HOME", vhome)
+		vssh := filepath.Join(vhome, ".ssh")
+		if info, err := os.Stat(vssh); err == nil && info.IsDir() {
+			args = append(args, "--ro-bind", vssh, vssh)
+		}
+	}
+	args = append(args, "--chdir", ws, "--die-with-parent")
 	for _, m := range masks {
 		switch m.kind {
 		case maskDir:

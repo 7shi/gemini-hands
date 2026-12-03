@@ -79,15 +79,17 @@ func RunCommand(rt *Runtime, session *Session, command string, daemon bool, wait
 	step := rt.NextStep(session)
 	taskID := fmt.Sprintf("%s/task-%d", session.ID, step)
 	cmd := shellCommand(command)
+	sandboxHome := ""
 	if rt.SandboxActive() {
-		wrapped, sErr := wrapSandboxCommand(cmd, workspace, rt.auditDeniedPaths())
+		sandboxHome = rt.SandboxHome()
+		wrapped, sErr := wrapSandboxCommand(cmd, workspace, sandboxHome, rt.SandboxReadOnly(), rt.auditDeniedPaths())
 		if sErr != nil {
 			return "", toolerr.Newf("run_command sandbox failed: %s", sErr.Error())
 		}
 		cmd = wrapped
 	}
 	cmd.Dir = workspace
-	cmd.Env = commandEnv(workspace)
+	cmd.Env = commandEnv(workspace, sandboxHome)
 	setSysProcAttr(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -194,6 +196,8 @@ func (rt *Runtime) KillAll() int {
 	}
 	closers := make([]func(), len(rt.closers))
 	copy(closers, rt.closers)
+	sbHome := rt.sandboxHome
+	rt.sandboxHome = ""
 	rt.mu.Unlock()
 	n := 0
 	for _, task := range tasks {
@@ -203,6 +207,9 @@ func (rt *Runtime) KillAll() int {
 	}
 	for _, fn := range closers {
 		fn()
+	}
+	if sbHome != "" {
+		_ = os.RemoveAll(sbHome)
 	}
 	return n
 }
@@ -403,7 +410,7 @@ func ensureWorkspace(path string) (string, error) {
 	return path, nil
 }
 
-func commandEnv(workspace string) []string {
+func commandEnv(workspace, sandboxHome string) []string {
 	overrides := map[string]string{
 		"PWD":       workspace,
 		"TERM":      "dumb",
@@ -412,12 +419,22 @@ func commandEnv(workspace string) []string {
 		"COLUMNS":   "80",
 		"LINES":     "24",
 	}
-	currentPath := ""
-	var out []string
+	existing := map[string]string{}
 	for _, kv := range os.Environ() {
 		key, val, _ := strings.Cut(kv, "=")
+		existing[key] = val
+	}
+	if sandboxHome != "" {
+		realHome, _ := os.UserHomeDir()
+		for k, v := range sandboxEnvOverrides(realHome, sandboxHome, existing) {
+			overrides[k] = v
+		}
+	}
+	currentPath := existing["PATH"]
+	var out []string
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
 		if key == "PATH" {
-			currentPath = val
 			continue
 		}
 		if _, skip := overrides[key]; skip {
@@ -428,7 +445,20 @@ func commandEnv(workspace string) []string {
 	if merged := mergeEnvPath(currentPath); merged != "" {
 		out = append(out, "PATH="+merged)
 	}
-	for _, key := range []string{"PWD", "TERM", "PAGER", "GIT_PAGER", "COLUMNS", "LINES"} {
+	baseKeys := []string{"PWD", "TERM", "PAGER", "GIT_PAGER", "COLUMNS", "LINES"}
+	baseSet := map[string]struct{}{}
+	for _, key := range baseKeys {
+		baseSet[key] = struct{}{}
+		out = append(out, key+"="+overrides[key])
+	}
+	var extraKeys []string
+	for key := range overrides {
+		if _, ok := baseSet[key]; !ok {
+			extraKeys = append(extraKeys, key)
+		}
+	}
+	sort.Strings(extraKeys)
+	for _, key := range extraKeys {
 		out = append(out, key+"="+overrides[key])
 	}
 	return out

@@ -364,7 +364,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 ## 行为约定
 
-**工作目录。** `workspace`（默认家目录）既是 `run_command` 的起始目录，也是所有文件与搜索工具的目录白名单。工作目录之外的路径（包括指向外部的符号链接）以及敏感凭据目录（`~/.gemini-hands`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.docker`、`~/.gemini`、`~/.config/gh`、`~/.config/gcloud`）对文件工具拒绝。当 `sandbox` 为 `none`（Seatbelt 或 bubblewrap 不可用，或使用了 `--no-sandbox` / `GEMINI_HANDS_NO_SANDBOX=1`）时，`run_command` 也会拒绝命令里写出的这些路径。沙箱开启时，`run_command` 可以读取 `~/.ssh`，其他凭据路径仍然被遮住。见下方「命令沙箱」。
+**工作目录。** `workspace`（默认家目录）既是 `run_command` 的起始目录，也是所有文件与搜索工具的目录白名单。工作目录之外的路径（包括指向外部的符号链接）以及敏感凭据目录（`~/.gemini-hands`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.docker`、`~/.gemini`、`~/.config/gh`、`~/.config/gcloud`）对文件工具拒绝。当 `sandbox` 为 `none`（Seatbelt 或 bubblewrap 不可用、处于嵌套沙箱，或使用了 `--no-sandbox` / `GEMINI_HANDS_NO_SANDBOX=1`）时，`run_command` 也会拒绝命令里写出的这些路径。沙箱开启时，`run_command` 运行在可写的虚拟 `$HOME` 中，只允许只读 `~/.ssh/config` 和 `known_hosts`；SSH 私钥与其他凭据/个人目录仍然被拦截。见下方「命令沙箱」。
 
 **初始化索引。** MCP `initialize` 下发的 `instructions` 以工具说明开头，接着是 `Workspace root:`，然后是工作区根下存在的 `AGENTS.md` 和 `CLAUDE.md`。每一行约定都带绝对路径，并说明动手前先读。技能只索引 `<workspace>/.agents/skills/*/SKILL.md`，不扫描 `.claude/skills`、`.opencode/skills`，也不扫描工作区根下的 `skills/`。每个技能一行，格式是 `name — description — 绝对路径`，取自 YAML frontmatter。这份 frontmatter 不可信：`name` 和 `description` 会清洗并限长，文件正文不会复制进 instructions。需要全文时再用 `read_file`。索引在服务启动时构建，并一直复用到约定文件或 `SKILL.md` 的 mtime 变化，因此普通工具调用不会再次遍历技能目录。instructions 控制在 8 KB 以内。工作区根路径和约定文件排在最前。技能列不下时，保留按名称排在前面的条目，末尾加上 `… and M more skills, call list_skills`。`list_skills` 返回 JSON 索引，最多 200 个技能，并把 JSON 控制在 56 KB 内，装不下的部分计入 `omitted`。
 
@@ -372,12 +372,12 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
 
-**命令沙箱。** macOS 上，若 `/usr/bin/sandbox-exec` 可执行，`run_command` 会包进 Seatbelt。Linux 上，若 `PATH` 里有 `bwrap` 且一次短探测成功，会包进 bubblewrap。此时 `server_info` 的 `sandbox` 为 `seatbelt` 或 `bwrap`。这不是封闭容器：
+**命令沙箱。** macOS 上会先做一次短试跑探测 `sandbox-exec` 是否可用，通过后将 `run_command` 包进 Seatbelt（若宿主桌面客户端本身已在 macOS 沙箱内导致 `sandbox_apply: Operation not permitted`，则自动降级为 `sandbox: none`，避免报错中断）。Linux 上，若 `PATH` 里有 `bwrap` 且短探测成功，会包进 bubblewrap。此时 `server_info` 的 `sandbox` 为 `seatbelt`、`bwrap` 或 `none`。这不是封闭容器：
 
-- 工作目录可写。Linux 上，命令里的 `/tmp` 是一块新的 tmpfs（`TMPDIR=/tmp`），不是宿主机的 `/tmp`。
-- Linux 把 `/` 只读绑定进去，所以磁盘上大部分文件仍然可读。网络仍然可用（`bwrap` 没有 `--unshare-net`）。写工作目录之外会得到只读文件系统错误。除 `~/.ssh` 以外的敏感凭据目录和审计日志会被遮住（目录换成 tmpfs，文件换成 `/dev/null`）。`~/.ssh` 保持可读，包括 `config`、`known_hosts` 和私钥，因此 `ssh` 的 Host 别名（例如 `ssh 6000D`）可用。该目录以只读方式绑定，写入 `~/.ssh` 仍然失败。模型可以读到 `~/.ssh` 里的 SSH 私钥。
-- macOS 拒绝工作目录和临时目录之外的写入，并拒绝读写除 `~/.ssh` 以外的凭据路径。`~/.ssh` 保持可读，包括 `config`、`known_hosts` 和私钥，因此 `ssh` 的 Host 别名可用。写入 `~/.ssh` 仍然被拒绝，即使该目录在工作目录里面。模型可以读到 `~/.ssh` 里的 SSH 私钥。Seatbelt 不会把磁盘上的其他文件藏起来。
-- Windows，以及 Seatbelt 或 bubblewrap 跑不起来的机器，报告 `sandbox: none`。
+- **工作目录与虚拟 `$HOME`。** 工作区与一个随服务生命周期创建的隔离可写虚拟 `$HOME` 可写（已把 `XDG_*`、`GOCACHE`、npm/uv 缓存指过去，并在启动时拷贝无害的 git / ssh 客户端配置副本、退出时自动清理）；宿主机已有工具链目录（`~/go`、`~/.cargo`、`~/.rustup`）保留只读可用。Linux 上 `/tmp` 也是独立的 tmpfs（`TMPDIR=/tmp`）。
+- **Linux（`bwrap`）。** 把 `/` 只读绑定进去（`--ro-bind / /`），网络仍开放（没有 `--unshare-net`），挂载可写虚拟 `$HOME`，并遮蔽敏感凭据目录（含 `~/.ssh`）、个人目录（`~/Documents`、`~/Desktop`、`~/Downloads`，除非工作区就在里面）、shell 历史和审计日志；仅重新只读绑定安全的 SSH 元数据文件（`~/.ssh/config`、`known_hosts`、`known_hosts2`）以及 `--sandbox-ro` 显式放行的路径，保证 SSH Host 别名与 `ssh-agent` 可用，同时私钥不可读。
+- **macOS（`seatbelt`）。** 拒绝向工作区、虚拟 `$HOME`（`.ssh` 除外）和临时目录之外写入，同时拒绝读写凭据路径（含 `~/.ssh`）、个人目录（除非工作区在其中）、shell 历史及审计日志；精准放行 `~/.ssh/config` / `known_hosts` 单文件只读与 `--sandbox-ro` 路径只读，确保 SSH 私钥不可被读取或列目录。
+- **降级与自定义只读。** Windows 以及 Seatbelt（含嵌套沙箱）或 `bwrap` 不可用的机器自动降级为 `sandbox: none` 并启用 `Confirm` 静态护栏。如需给特定工具额外放行宿主机只读配置目录，可重复传入 `--sandbox-ro <path>` 或设置 `GEMINI_HANDS_SANDBOX_RO`。
 
 沙箱开着时，本机和 stdio 模式在破坏性命令之前不再要求 `Confirm`。命令会直接执行，只受上面的操作系统限制。远程 HTTP 即使开了沙箱，仍然要在 `/web` 上「批准一次」，再带 `Confirm: true`。`--no-sandbox` 或 `GEMINI_HANDS_NO_SANDBOX=1` 强制 `sandbox: none`。
 
@@ -450,6 +450,7 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 | `GEMINI_SPACE_HOME` | 同上（旧名） |
 | `GEMINI_HANDS_LANG` | `zh` 或 `en`，覆盖配置里的语言 |
 | `GEMINI_HANDS_NO_SANDBOX` | 设为 `1` 时关闭 Seatbelt / bubblewrap，改用 Confirm 拦截 |
+| `GEMINI_HANDS_SANDBOX_RO` | 额外只读放行给沙箱的宿主机路径（按路径分隔符拼接，等同 `--sandbox-ro`） |
 | `GEMINI_HANDS_AUDIT_LOG` | 审计 JSONL 路径，或 `off` / `none` 关闭。默认 `~/.gemini-hands/audit.jsonl` |
 | `GEMINI_HANDS_NO_LOGIN_PATH` | 设为 `1` 时不为图形界面启动去探测 Unix 登录 shell 的 `PATH` |
 

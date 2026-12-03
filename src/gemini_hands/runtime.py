@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import secrets
+import shutil
 import signal
 import threading
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_hands.guard import destructive_reason, is_sensitive_path, refuse_destructive
-from gemini_hands.sandbox import backend_name, sandbox_available
+from gemini_hands.sandbox import backend_name, normalize_readonly_paths, prepare_sandbox_home, sandbox_available
 
 __all__ = ["Activity", "Approval", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
 
@@ -99,6 +100,8 @@ class Runtime:
         self._capability = None
         self._cap_lock = threading.Lock()
         self._sandbox_enabled = sandbox_available()
+        self._sandbox_home = ""
+        self._sandbox_ro: list[str] = []
         self._audit_path = ""
         self._audit_file_lock = threading.Lock()
         self._closers: list = []
@@ -138,6 +141,32 @@ class Runtime:
         if not path:
             return []
         return [path, path + ".1"]
+
+    def set_sandbox_read_only(self, paths: list[str]) -> None:
+        norm = normalize_readonly_paths(paths)
+        with self._guard:
+            self._sandbox_ro = norm
+
+    def sandbox_read_only(self) -> list[str]:
+        with self._guard:
+            return list(self._sandbox_ro)
+
+    def sandbox_home(self) -> str:
+        with self._guard:
+            if not self._sandbox_enabled:
+                return ""
+            if self._sandbox_home:
+                return self._sandbox_home
+        created = prepare_sandbox_home(str(Path.home()))
+        with self._guard:
+            if not self._sandbox_enabled:
+                shutil.rmtree(created, ignore_errors=True)
+                return ""
+            if not self._sandbox_home:
+                self._sandbox_home = created
+                return created
+            shutil.rmtree(created, ignore_errors=True)
+            return self._sandbox_home
 
     def on_close(self, fn) -> None:
         if fn is None:
@@ -334,8 +363,12 @@ class Runtime:
                     done.set()
         with self._guard:
             closers = list(self._closers)
+            sb_home = self._sandbox_home
+            self._sandbox_home = ""
         for fn in closers:
             fn()
+        if sb_home:
+            shutil.rmtree(sb_home, ignore_errors=True)
         return killed
 
     def _append_audit_line(

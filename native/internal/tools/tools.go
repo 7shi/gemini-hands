@@ -39,9 +39,9 @@ A path written by one Gemini session is claimed. Another session cannot write th
 func guideText(sandboxMode string) string {
 	switch sandboxMode {
 	case "seatbelt":
-		return baseGuide + "Commands run inside a macOS Seatbelt sandbox: files inside the workspace are fully authorized for read and write, while writes outside the workspace (other than temporary directories) and access to sensitive credential paths are blocked by the OS.\n"
+		return baseGuide + "Commands run inside a macOS Seatbelt sandbox with an isolated writable HOME (harmless configs projected): files inside the workspace are authorized for read/write, writes outside workspace/HOME/temp and access to sensitive credentials (including SSH private keys) or personal home folders are blocked by the OS (pass --sandbox-ro for extra read-only host paths).\n"
 	case "bwrap":
-		return baseGuide + "Commands run inside a Linux bubblewrap (bwrap) sandbox: files inside the workspace are fully authorized for read and write, /tmp is an isolated virtual temporary directory, and writes outside the workspace or access to sensitive credential paths are blocked by the OS.\n"
+		return baseGuide + "Commands run inside a Linux bubblewrap (bwrap) sandbox with isolated writable HOME and virtual /tmp: files inside the workspace are authorized for read/write, while writes outside and access to sensitive credentials (including SSH private keys) or personal home folders are blocked by the OS (pass --sandbox-ro for extra read-only host paths).\n"
 	default:
 		return baseGuide + "Destructive commands are refused until the owner approves (on the audit page in remote mode, or in chat locally) and the same call is retried with Confirm true.\n"
 	}

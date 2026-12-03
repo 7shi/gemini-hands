@@ -3,34 +3,76 @@
 package runtime
 
 import (
+	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/luckfu/gemini-hands/native/internal/guard"
 )
 
 const sandboxExecPath = "/usr/bin/sandbox-exec"
 
+var (
+	seatbeltProbeMu sync.Mutex
+	seatbeltProbed  bool
+	seatbeltUsable  bool
+)
+
+func resetSeatbeltProbe() {
+	seatbeltProbeMu.Lock()
+	seatbeltProbed = false
+	seatbeltUsable = false
+	seatbeltProbeMu.Unlock()
+}
+
 func sandboxAvailable() bool {
 	if os.Getenv("GEMINI_HANDS_NO_SANDBOX") == "1" {
 		return false
 	}
+	seatbeltProbeMu.Lock()
+	defer seatbeltProbeMu.Unlock()
+	if seatbeltProbed {
+		return seatbeltUsable
+	}
+	seatbeltProbed = true
 	info, err := os.Stat(sandboxExecPath)
-	return err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		seatbeltUsable = false
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, sandboxExecPath, "-p", "(version 1)\n(allow default)\n", "/bin/sh", "-c", "true")
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	seatbeltUsable = cmd.Run() == nil
+	return seatbeltUsable
 }
 
 func sandboxName() string {
 	return "seatbelt"
 }
 
-func wrapSandboxCommand(cmd *exec.Cmd, workspace string, extraDenied []string) (*exec.Cmd, error) {
-	ssh, deny := partitionSSH(seatbeltSensitivePaths())
-	if len(extraDenied) > 0 {
-		deny = append(append([]string{}, deny...), extraDenied...)
-	}
-	profile := seatbeltProfile(workspace, defaultTempDirs(), deny, ssh)
+func wrapSandboxCommand(cmd *exec.Cmd, workspace, sandboxHome string, extraRO, auditDenied []string) (*exec.Cmd, error) {
+	home, _ := os.UserHomeDir()
+	deny := append([]string{}, seatbeltSensitivePaths()...)
+	deny = append(deny, personalDenyPaths(home, workspace)...)
+
+	profile := seatbeltProfile(seatbeltOptions{
+		Workspace:         workspace,
+		SandboxHome:       sandboxHome,
+		TempDirs:          defaultTempDirs(),
+		DenyPaths:         deny,
+		SSHMetaDirs:       sshDirPaths(home),
+		AllowReadLiterals: safeSSHFiles(home),
+		AllowReadSubpaths: extraRO,
+		AuditDenied:       auditDenied,
+	})
 	args := make([]string, 0, len(cmd.Args)+2)
 	args = append(args, "-p", profile, cmd.Path)
 	if len(cmd.Args) > 1 {

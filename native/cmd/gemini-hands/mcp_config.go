@@ -21,6 +21,7 @@ type stdioStartupOptions struct {
 	DisableAudit   bool
 	DisableSandbox bool
 	SandboxMode    string
+	SandboxRO      []string
 }
 
 func resolvedBinaryPath() string {
@@ -48,6 +49,12 @@ func stdioMCPConfigJSON(opts stdioStartupOptions) string {
 	}
 	if opts.DisableSandbox {
 		args = append(args, "--no-sandbox")
+	} else {
+		for _, ro := range opts.SandboxRO {
+			if strings.TrimSpace(ro) != "" {
+				args = append(args, "--sandbox-ro", ro)
+			}
+		}
 	}
 	payload := map[string]any{
 		"mcpServers": map[string]any{
@@ -85,13 +92,16 @@ func formatStdioStartup(opts stdioStartupOptions) string {
 	b.WriteByte('\n')
 	fmt.Fprintf(&b, "Workspace: %s\n", opts.Workspace)
 	fmt.Fprintf(&b, "Sandbox:   %s\n", mode)
+	if len(opts.SandboxRO) > 0 {
+		fmt.Fprintf(&b, "Sandbox RO: %s\n", strings.Join(opts.SandboxRO, ", "))
+	}
 	fmt.Fprintf(&b, "Audit log: %s\n", auditLabel)
 	b.WriteString("MCP service config (mcpServers):\n")
 	b.WriteString(stdioMCPConfigJSON(opts))
 	return b.String()
 }
 
-func formatHTTPStartupConfig(workspace, sandboxMode, auditPath, mcpURL string) string {
+func formatHTTPStartupConfig(workspace, sandboxMode, auditPath, mcpURL string, sandboxRO ...string) string {
 	auditLabel := auditPath
 	if auditLabel == "" {
 		auditLabel = "disabled"
@@ -102,6 +112,9 @@ func formatHTTPStartupConfig(workspace, sandboxMode, auditPath, mcpURL string) s
 	var b strings.Builder
 	fmt.Fprintf(&b, "Workspace: %s\n", workspace)
 	fmt.Fprintf(&b, "Sandbox:   %s\n", sandboxMode)
+	if len(sandboxRO) > 0 {
+		fmt.Fprintf(&b, "Sandbox RO: %s\n", strings.Join(sandboxRO, ", "))
+	}
 	fmt.Fprintf(&b, "Audit log: %s\n", auditLabel)
 	b.WriteString("MCP service config (mcpServers):\n")
 	b.WriteString(httpMCPConfigJSON(mcpURL))
