@@ -5,12 +5,14 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -30,24 +32,28 @@ const (
 
 // Model is the setup screen. Tests drive it with Key and read View.
 type Model struct {
-	screens    []int
-	existing   *config.Config
-	language   string
-	langIndex  int
-	mode       int
-	port       string
-	workspace  string
-	url        string
-	cursors    [3]int
-	focus      int
-	button     int
-	errText    string
-	back       bool
-	hold       int
-	listenHost string
-	saved      *setup.Result
-	done       bool
-	result     *setup.Result
+	screens      []int
+	existing     *config.Config
+	language     string
+	langIndex    int
+	mode         int
+	port         string
+	workspace    string
+	url          string
+	cursors      [3]int
+	focus        int
+	button       int
+	errText      string
+	back         bool
+	hold         int
+	listenHost   string
+	saved        *setup.Result
+	done         bool
+	result       *setup.Result
+	width        int
+	height       int
+	scrollTop    int
+	scrollManual bool
 }
 
 // NewModel builds the screen the Python app would push first.
@@ -79,24 +85,111 @@ func Run(existing *config.Config, edit bool, in io.Reader, out io.Writer) (*setu
 	if !ok || !term.IsTerminal(int(file.Fd())) {
 		return nil, fmt.Errorf("setup UI needs a terminal")
 	}
+	sizeFD := int(file.Fd())
+	if outFile, ok := out.(*os.File); ok && term.IsTerminal(int(outFile.Fd())) {
+		sizeFD = int(outFile.Fd())
+	}
 	state, err := term.MakeRaw(int(file.Fd()))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = term.Restore(int(file.Fd()), state) }()
-	fmt.Fprint(out, "\033[?1049h\033[?25l")
-	defer fmt.Fprint(out, "\033[?25h\033[?1049l")
+	_, _ = io.WriteString(out, "\033[?1049h\033[?25l\033[2J\033[H")
+	defer func() { _, _ = io.WriteString(out, "\033[0m\033[?25h\033[?1049l") }()
+
 	m := NewModel(existing, edit)
-	for !m.Done() {
-		fmt.Fprint(out, "\033[H\033[2J")
-		fmt.Fprint(out, m.View())
-		key, err := readKey(file)
-		if err != nil {
-			return nil, err
+	w, h := readTermSize(sizeFD)
+	m.SetSize(w, h)
+
+	resizeCh, stopResize := watchResize(sizeFD)
+	defer stopResize()
+
+	reqRead := make(chan struct{}, 1)
+	keyCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+
+	go func() {
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-reqRead:
+			}
+			key, err := readKey(file)
+			if err != nil {
+				select {
+				case errCh <- err:
+				case <-doneCh:
+				}
+				return
+			}
+			select {
+			case keyCh <- key:
+			case <-doneCh:
+				return
+			}
 		}
-		m.Key(key)
+	}()
+
+	reqRead <- struct{}{}
+	dirty := true
+	for !m.Done() {
+		if dirty {
+			_, _ = io.WriteString(out, formatRawFrame(m.View()))
+			dirty = false
+		}
+		select {
+		case <-resizeCh:
+			nw, nh := readTermSize(sizeFD)
+			if nw != m.width || nh != m.height {
+				m.SetSize(nw, nh)
+				dirty = true
+			}
+		case err := <-errCh:
+			return nil, err
+		case key := <-keyCh:
+			if key != "" {
+				m.Key(key)
+				dirty = true
+			}
+			if !m.Done() {
+				select {
+				case reqRead <- struct{}{}:
+				default:
+				}
+			}
+		}
 	}
 	return m.Result(), nil
+}
+
+func readTermSize(fd int) (int, int) {
+	w, h, err := term.GetSize(fd)
+	if err == nil && w > 0 && h > 0 {
+		return w, h
+	}
+	return 80, 24
+}
+
+// SetSize updates the viewport width and height used by View.
+// Non-positive dimensions reset that axis to automatic/unsized behavior.
+func (m *Model) SetSize(width, height int) {
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+	m.width = width
+	m.height = height
+	m.scrollManual = false
+}
+
+// Size returns the configured viewport width and height.
+func (m *Model) Size() (int, int) {
+	return m.width, m.height
 }
 
 // Done reports that the screen has exited.
@@ -142,8 +235,14 @@ func (m *Model) keyHome(key string) {
 	switch key {
 	case "tab", "right", "down":
 		m.button = (m.button + 1) % 2
+		m.scrollManual = false
 	case "shift+tab", "left", "up":
 		m.button = (m.button + 1) % 2
+		m.scrollManual = false
+	case "pgup":
+		m.scrollPage(-5)
+	case "pgdown":
+		m.scrollPage(5)
 	case "enter":
 		if m.button == 0 {
 			m.finishExisting(true)
@@ -160,6 +259,11 @@ func (m *Model) keyDone(key string) {
 	switch key {
 	case "tab", "right", "down", "shift+tab", "left", "up":
 		m.button = (m.button + 1) % 2
+		m.scrollManual = false
+	case "pgup":
+		m.scrollPage(-5)
+	case "pgdown":
+		m.scrollPage(5)
 	case "enter":
 		m.finish(m.button == 0)
 	case "esc":
@@ -175,6 +279,10 @@ func (m *Model) keyForm(key string) {
 		m.move(-1)
 	case "esc":
 		m.goBack()
+	case "pgup":
+		m.scrollPage(-5)
+	case "pgdown":
+		m.scrollPage(5)
 	case "up":
 		if m.focus <= 1 {
 			m.nudge(-1)
@@ -194,6 +302,7 @@ func (m *Model) keyForm(key string) {
 		}
 		if m.focus == 5 {
 			m.button = (m.button + 2) % 3
+			m.scrollManual = false
 			return
 		}
 		m.moveCursor(-1)
@@ -204,9 +313,14 @@ func (m *Model) keyForm(key string) {
 		}
 		if m.focus == 5 {
 			m.button = (m.button + 1) % 3
+			m.scrollManual = false
 			return
 		}
 		m.moveCursor(1)
+	case "home":
+		m.setCursorEdge(true)
+	case "end":
+		m.setCursorEdge(false)
 	case "enter":
 		if m.focus == 5 {
 			switch m.button {
@@ -218,12 +332,20 @@ func (m *Model) keyForm(key string) {
 				m.goBack()
 			}
 		}
-	case "backspace":
+	case "backspace", "delete":
 		m.editField(key)
 	default:
 		if m.focus >= 2 && m.focus <= 4 && utf8.RuneCountInString(key) == 1 {
 			m.editField(key)
 		}
+	}
+}
+
+func (m *Model) scrollPage(delta int) {
+	m.scrollManual = true
+	m.scrollTop += delta
+	if m.scrollTop < 0 {
+		m.scrollTop = 0
 	}
 }
 
@@ -251,11 +373,15 @@ func (m *Model) openForm(back bool) {
 		m.url = m.existing.PublicBaseURL
 	}
 	m.cursors = [3]int{len([]rune(m.port)), len([]rune(m.workspace)), len([]rune(m.url))}
+	m.scrollTop = 0
+	m.scrollManual = false
 	i18n.Set(m.language)
 	m.screens = append(m.screens, scrForm)
 }
 
 func (m *Model) goBack() {
+	m.scrollTop = 0
+	m.scrollManual = false
 	if m.back && len(m.screens) > 1 {
 		m.screens = m.screens[:len(m.screens)-1]
 		m.button = 1
@@ -270,6 +396,7 @@ func (m *Model) save(start bool) {
 	cfg, err := setup.FromForm(m.modeName(), m.port, m.url, m.workspace, m.language, m.hold)
 	if err != nil {
 		m.errText = err.Error()
+		m.scrollManual = false
 		return
 	}
 	cfg.ListenHost = m.listenHost
@@ -291,6 +418,8 @@ func (m *Model) save(start bool) {
 		return
 	}
 	m.button = 0
+	m.scrollTop = 0
+	m.scrollManual = false
 	m.screens = append(m.screens, scrDone)
 }
 
@@ -315,24 +444,29 @@ func (m *Model) finishExisting(start bool) {
 
 func (m *Model) viewHome() string {
 	lang := m.existing.Language
-	var b strings.Builder
-	b.WriteString(title("Gemini Hands"))
-	b.WriteString("\n\n")
-	b.WriteString(strings.Join(setup.ClientLines(*m.existing), "\n"))
-	b.WriteString("\n\n")
-	b.WriteString(i18n.TLang(lang, "cli.password_label", map[string]any{"token": readOwnerToken()}))
-	b.WriteString("\n\n")
-	b.WriteString(dim(i18n.TLang(lang, "home.hint", nil)))
-	b.WriteString("\n\n")
-	b.WriteString(button(i18n.TLang(lang, "home.start", nil), m.button == 0, true))
-	b.WriteString("  ")
-	b.WriteString(button(i18n.TLang(lang, "home.edit", nil), m.button == 1, false))
-	b.WriteString("\n")
-	return pad(b.String())
+	_, contentWidth := layoutMetrics(m.width)
+
+	header := styleLines(wrapPlain("Gemini Hands", contentWidth), "\033[1m", "\033[0m")
+
+	var body []string
+	body = append(body, wrapPlain(strings.Join(setup.ClientLines(*m.existing), "\n"), contentWidth)...)
+	body = append(body, "")
+	body = append(body, wrapPlain(i18n.TLang(lang, "cli.password_label", map[string]any{"token": readOwnerToken()}), contentWidth)...)
+	body = append(body, "")
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "home.hint", nil), contentWidth), "\033[2m", "\033[0m")...)
+
+	footer := buttonLines([]string{
+		i18n.TLang(lang, "home.start", nil),
+		i18n.TLang(lang, "home.edit", nil),
+	}, m.button, 0, contentWidth)
+
+	return composeScreen(m.width, m.height, header, body, footer, &m.scrollTop, 0, len(body), m.scrollManual)
 }
 
 func (m *Model) viewDone() string {
 	lang := m.saved.Config.Language
+	_, contentWidth := layoutMetrics(m.width)
+
 	lines := []string{
 		i18n.TLang(lang, "cli.written", map[string]any{"path": m.saved.Path}),
 	}
@@ -341,58 +475,75 @@ func (m *Model) viewDone() string {
 		i18n.TLang(lang, "cli.password_label", map[string]any{"token": m.saved.Token}),
 		i18n.TLang(lang, "cli.password_hint", nil),
 	)
-	var b strings.Builder
-	b.WriteString(strings.Join(lines, "\n"))
-	b.WriteString("\n\n")
-	b.WriteString(button(i18n.TLang(lang, "done.start", nil), m.button == 0, true))
-	b.WriteString("  ")
-	b.WriteString(button(i18n.TLang(lang, "done.done", nil), m.button == 1, false))
-	b.WriteString("\n")
-	return pad(b.String())
+
+	body := wrapPlain(strings.Join(lines, "\n"), contentWidth)
+	footer := buttonLines([]string{
+		i18n.TLang(lang, "done.start", nil),
+		i18n.TLang(lang, "done.done", nil),
+	}, m.button, 0, contentWidth)
+
+	return composeScreen(m.width, m.height, nil, body, footer, &m.scrollTop, 0, len(body), m.scrollManual)
 }
 
 func (m *Model) viewForm() string {
 	lang := m.language
 	remote := m.modeName() != "local"
-	var b strings.Builder
-	b.WriteString(title(i18n.TLang(lang, "form.title", nil)))
-	b.WriteString("\n\n")
-	b.WriteString("语言 / Language\n")
-	b.WriteString(radio("中文", m.langIndex == 0, m.focus == 0 && m.langIndex == 0))
-	b.WriteString("\n")
-	b.WriteString(radio("English", m.langIndex == 1, m.focus == 0 && m.langIndex == 1))
-	b.WriteString("\n\n")
-	b.WriteString(i18n.TLang(lang, "form.connect", nil))
-	b.WriteString("\n")
+	_, contentWidth := layoutMetrics(m.width)
+
+	header := styleLines(wrapPlain(i18n.TLang(lang, "form.title", nil), contentWidth), "\033[1m", "\033[0m")
+
+	var body []string
+	var secStart [6]int
+	var secEnd [6]int
+
+	secStart[0] = len(body)
+	body = append(body, wrapPlain("语言 / Language", contentWidth)...)
+	body = append(body, radioLines("中文", m.langIndex == 0, m.focus == 0 && m.langIndex == 0, contentWidth)...)
+	body = append(body, radioLines("English", m.langIndex == 1, m.focus == 0 && m.langIndex == 1, contentWidth)...)
+	secEnd[0] = len(body)
+	body = append(body, "")
+
+	secStart[1] = len(body)
+	body = append(body, wrapPlain(i18n.TLang(lang, "form.connect", nil), contentWidth)...)
 	for i, item := range setup.ModeLabels(lang) {
-		b.WriteString(radio(item[1], m.mode == i, m.focus == 1 && m.mode == i))
-		b.WriteString("\n")
+		body = append(body, radioLines(item[1], m.mode == i, m.focus == 1 && m.mode == i, contentWidth)...)
 	}
-	b.WriteString("\n")
-	b.WriteString(i18n.TLang(lang, "form.port", nil))
-	b.WriteString("\n")
-	b.WriteString(field(m.port, "", m.cursors[0], m.focus == 2))
-	b.WriteString("\n")
-	b.WriteString(i18n.TLang(lang, "form.workspace", nil))
-	b.WriteString("\n")
-	b.WriteString(field(m.workspace, i18n.TLang(lang, "form.workspace_placeholder", nil), m.cursors[1], m.focus == 3))
-	b.WriteString("\n\n")
-	b.WriteString(dim(m.guide()))
-	b.WriteString("\n")
+	secEnd[1] = len(body)
+	body = append(body, "")
+
+	secStart[2] = len(body)
+	body = append(body, wrapPlain(i18n.TLang(lang, "form.port", nil), contentWidth)...)
+	body = append(body, strings.Split(field(m.port, "", m.cursors[0], m.focus == 2, contentWidth), "\n")...)
+	secEnd[2] = len(body)
+
+	secStart[3] = len(body)
+	body = append(body, wrapPlain(i18n.TLang(lang, "form.workspace", nil), contentWidth)...)
+	body = append(body, strings.Split(field(m.workspace, i18n.TLang(lang, "form.workspace_placeholder", nil), m.cursors[1], m.focus == 3, contentWidth), "\n")...)
+	secEnd[3] = len(body)
+	body = append(body, "")
+	body = append(body, styleLines(wrapPlain(m.guide(), contentWidth), "\033[2m", "\033[0m")...)
+
 	if remote {
-		b.WriteString("\n")
-		b.WriteString(setup.URLLabel(m.modeName(), lang))
-		b.WriteString("\n")
-		b.WriteString(field(m.url, setup.URLPlaceholder(m.modeName(), lang), m.cursors[2], m.focus == 4))
-		b.WriteString("\n")
+		body = append(body, "")
+		secStart[4] = len(body)
+		body = append(body, wrapPlain(setup.URLLabel(m.modeName(), lang), contentWidth)...)
+		body = append(body, strings.Split(field(m.url, setup.URLPlaceholder(m.modeName(), lang), m.cursors[2], m.focus == 4, contentWidth), "\n")...)
+		secEnd[4] = len(body)
 	}
-	b.WriteString("\n")
-	b.WriteString(box(setup.Preview(m.modeName(), m.port, m.url, m.workspace, lang)))
+
+	body = append(body, "")
+	previewStart := len(body)
+	body = append(body, strings.Split(box(setup.Preview(m.modeName(), m.port, m.url, m.workspace, lang), contentWidth), "\n")...)
 	if m.errText != "" {
-		b.WriteString("\n")
-		b.WriteString(red(m.errText))
+		errStart := len(body)
+		body = append(body, styleLines(wrapPlain(m.errText, contentWidth), "\033[31m", "\033[0m")...)
+		secStart[5] = errStart
+		secEnd[5] = len(body)
+	} else {
+		secStart[5] = previewStart
+		secEnd[5] = len(body)
 	}
-	b.WriteString("\n\n")
+
 	backLabel := i18n.TLang(lang, "form.cancel", nil)
 	if m.back {
 		backLabel = i18n.TLang(lang, "form.back", nil)
@@ -402,14 +553,17 @@ func (m *Model) viewForm() string {
 		i18n.TLang(lang, "form.save", nil),
 		backLabel,
 	}
-	for i, label := range labels {
-		if i > 0 {
-			b.WriteString("  ")
-		}
-		b.WriteString(button(label, m.focus == 5 && m.button == i, i == 0))
+	focusedBtn := -1
+	if m.focus == 5 {
+		focusedBtn = m.button
 	}
-	b.WriteString("\n")
-	return pad(b.String())
+	footer := buttonLines(labels, focusedBtn, 0, contentWidth)
+
+	focusIdx := m.focus
+	if focusIdx < 0 || focusIdx >= len(secStart) {
+		focusIdx = 0
+	}
+	return composeScreen(m.width, m.height, header, body, footer, &m.scrollTop, secStart[focusIdx], secEnd[focusIdx], m.scrollManual)
 }
 
 func (m *Model) guide() string {
@@ -451,9 +605,11 @@ func (m *Model) move(delta int) {
 		at = 0
 	}
 	m.focus = items[at]
+	m.scrollManual = false
 }
 
 func (m *Model) nudge(delta int) {
+	m.scrollManual = false
 	if m.focus == 0 {
 		m.langIndex += delta
 		if m.langIndex < 0 {
@@ -533,6 +689,21 @@ func (m *Model) moveCursor(delta int) {
 	if m.cursors[slot] > n {
 		m.cursors[slot] = n
 	}
+	m.scrollManual = false
+}
+
+func (m *Model) setCursorEdge(toStart bool) {
+	slot := m.fieldIndex()
+	if slot < 0 {
+		return
+	}
+	if toStart {
+		m.cursors[slot] = 0
+	} else {
+		text, _ := m.fieldText()
+		m.cursors[slot] = len([]rune(text))
+	}
+	m.scrollManual = false
 }
 
 func (m *Model) editField(key string) {
@@ -549,19 +720,26 @@ func (m *Model) editField(key string) {
 	if cur > len(rs) {
 		cur = len(rs)
 	}
-	if key == "backspace" {
+	switch key {
+	case "backspace":
 		if cur == 0 {
 			return
 		}
 		rs = append(rs[:cur-1], rs[cur:]...)
 		cur--
-	} else {
+	case "delete":
+		if cur >= len(rs) {
+			return
+		}
+		rs = append(rs[:cur], rs[cur+1:]...)
+	default:
 		rs = append(rs[:cur], append([]rune(key), rs[cur:]...)...)
 		cur += utf8.RuneCountInString(key)
 	}
 	m.setField(string(rs), slot)
 	m.cursors[slot] = cur
 	m.errText = ""
+	m.scrollManual = false
 }
 
 func (m *Model) top() int {
@@ -571,21 +749,7 @@ func (m *Model) top() int {
 	return m.screens[len(m.screens)-1]
 }
 
-func title(text string) string { return "\033[1m" + text + "\033[0m" }
-func dim(text string) string   { return "\033[2m" + text + "\033[0m" }
-func red(text string) string   { return "\033[31m" + text + "\033[0m" }
-
-func radio(label string, on, focused bool) string {
-	mark := "○"
-	if on {
-		mark = "◉"
-	}
-	prefix := "  "
-	if focused {
-		prefix = "> "
-	}
-	return prefix + mark + " " + label
-}
+func dim(text string) string { return "\033[2m" + text + "\033[0m" }
 
 func button(label string, focused, primary bool) string {
 	text := " " + label + " "
@@ -596,86 +760,6 @@ func button(label string, focused, primary bool) string {
 		return "\033[1m" + text + "\033[0m"
 	}
 	return text
-}
-
-func field(value, placeholder string, cur int, focused bool) string {
-	shown := value
-	muted := false
-	if shown == "" {
-		shown = placeholder
-		muted = true
-	}
-	rs := []rune(shown)
-	if cur < 0 {
-		cur = 0
-	}
-	if cur > len(rs) {
-		cur = len(rs)
-	}
-	body := string(rs)
-	if focused && !muted {
-		if cur >= len(rs) {
-			body += "\033[7m \033[0m"
-		} else {
-			body = string(rs[:cur]) + "\033[7m" + string(rs[cur:cur+1]) + "\033[0m" + string(rs[cur+1:])
-		}
-	}
-	width := 36
-	padN := width - len([]rune(shown))
-	if focused && !muted {
-		padN--
-	}
-	if padN < 0 {
-		padN = 0
-	}
-	line := "│ " + body + strings.Repeat(" ", padN) + "│"
-	if muted && shown != "" {
-		line = "│ " + dim(shown) + strings.Repeat(" ", padN) + "│"
-	}
-	bar := strings.Repeat("─", width+2)
-	color := ""
-	reset := ""
-	if focused {
-		color = "\033[36m"
-		reset = "\033[0m"
-	}
-	return color + "╭" + bar + "╮" + reset + "\n" + line + "\n" + color + "╰" + bar + "╯" + reset
-}
-
-func box(text string) string {
-	lines := strings.Split(text, "\n")
-	width := 40
-	for _, line := range lines {
-		if n := len([]rune(line)); n+2 > width {
-			width = n + 2
-		}
-	}
-	if width > 76 {
-		width = 76
-	}
-	bar := strings.Repeat("─", width)
-	var b strings.Builder
-	b.WriteString("\033[36m┌" + bar + "┐\033[0m\n")
-	for _, line := range lines {
-		rs := []rune(line)
-		if len(rs) > width-2 {
-			rs = rs[:width-2]
-		}
-		padN := width - 2 - len(rs)
-		b.WriteString("\033[36m│\033[0m " + string(rs) + strings.Repeat(" ", padN) + "\033[36m│\033[0m\n")
-	}
-	b.WriteString("\033[36m└" + bar + "┘\033[0m")
-	return b.String()
-}
-
-func pad(text string) string {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if line != "" {
-			lines[i] = "  " + line
-		}
-	}
-	return "\n" + strings.Join(lines, "\n")
 }
 
 func readOwnerToken() string {
@@ -691,12 +775,27 @@ func readOwnerToken() string {
 	return strings.TrimSpace(token)
 }
 
-func readKey(file *os.File) (string, error) {
+func readOneByte(file *os.File) (byte, error) {
 	var one [1]byte
-	if _, err := file.Read(one[:]); err != nil {
+	for {
+		n, err := file.Read(one[:])
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return 0, err
+		}
+		if n == 1 {
+			return one[0], nil
+		}
+	}
+}
+
+func readKey(file *os.File) (string, error) {
+	b, err := readOneByte(file)
+	if err != nil {
 		return "", err
 	}
-	b := one[0]
 	switch b {
 	case 3, 4:
 		return "ctrl+c", nil
@@ -708,28 +807,47 @@ func readKey(file *os.File) (string, error) {
 		return "backspace", nil
 	case 27:
 		_ = file.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
-		var seq [8]byte
-		n, _ := io.ReadFull(file, seq[:1])
-		if n == 1 && seq[0] == '[' {
-			extra := make([]byte, 0, 4)
-			for len(extra) < 4 {
-				var nxt [1]byte
-				if _, err := file.Read(nxt[:]); err != nil {
-					break
+		var first [1]byte
+		n, _ := io.ReadFull(file, first[:1])
+		seq := make([]byte, 0, 16)
+		if n == 1 {
+			seq = append(seq, first[0])
+			switch first[0] {
+			case '[':
+				for len(seq) < 16 {
+					var nxt [1]byte
+					if _, rErr := file.Read(nxt[:]); rErr != nil {
+						break
+					}
+					seq = append(seq, nxt[0])
+					if nxt[0] >= 0x40 && nxt[0] <= 0x7E {
+						break
+					}
 				}
-				extra = append(extra, nxt[0])
-				if (nxt[0] >= 'A' && nxt[0] <= 'Z') || (nxt[0] >= 'a' && nxt[0] <= 'z') {
-					break
+			case 'O':
+				var nxt [1]byte
+				if _, rErr := file.Read(nxt[:]); rErr == nil {
+					seq = append(seq, nxt[0])
 				}
 			}
-			seqBytes := append([]byte{'['}, extra...)
-			n = copy(seq[:], seqBytes)
 		}
 		_ = file.SetReadDeadline(time.Time{})
 		if n == 0 {
 			return "esc", nil
 		}
-		s := string(seq[:n])
+		s := string(seq)
+		switch s {
+		case "[3~":
+			return "delete", nil
+		case "[5~":
+			return "pgup", nil
+		case "[6~":
+			return "pgdown", nil
+		case "[1~", "[7~", "[H", "OH":
+			return "home", nil
+		case "[4~", "[8~", "[F", "OF":
+			return "end", nil
+		}
 		switch {
 		case strings.HasSuffix(s, "A"):
 			return "up", nil
@@ -739,7 +857,7 @@ func readKey(file *os.File) (string, error) {
 			return "right", nil
 		case strings.HasSuffix(s, "D"):
 			return "left", nil
-		case strings.Contains(s, "Z"):
+		case strings.HasSuffix(s, "Z"):
 			return "shift+tab", nil
 		default:
 			// Focus, mouse, and other CSI sequences are not cancel.
@@ -761,11 +879,11 @@ func readKey(file *os.File) (string, error) {
 		}
 		buf := []byte{b}
 		for len(buf) < size {
-			var next [1]byte
-			if _, err := file.Read(next[:]); err != nil {
-				return "", err
+			next, rErr := readOneByte(file)
+			if rErr != nil {
+				return "", rErr
 			}
-			buf = append(buf, next[0])
+			buf = append(buf, next)
 		}
 		return string(buf), nil
 	}

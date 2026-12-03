@@ -188,6 +188,190 @@ func TestCancelExitsWithoutSaving(t *testing.T) {
 	}
 }
 
+func TestUnicodeDisplayWidthAndWrap(t *testing.T) {
+	if got := visibleWidth("中文abc"); got != 7 {
+		t.Fatalf("expected CJK+ASCII width 7, got %d", got)
+	}
+	if got := visibleWidth("\033[36m╭──╮\033[0m"); got != 4 {
+		t.Fatalf("expected ANSI border width 4, got %d", got)
+	}
+	if got := visibleWidth("\033[1m语言 / Language\033[0m"); got != 15 {
+		t.Fatalf("expected styled bilingual label width 15, got %d", got)
+	}
+
+	wrappedURL := wrapPlain("https://very-long-tunnel-subdomain.trycloudflare.com/some/deep/path/to/mcp", 28)
+	if len(wrappedURL) < 3 {
+		t.Fatalf("expected URL to wrap onto multiple lines, got %v", wrappedURL)
+	}
+	for _, line := range wrappedURL {
+		if w := visibleWidth(line); w > 28 {
+			t.Fatalf("wrapped line width %d > 28: %q", w, line)
+		}
+	}
+
+	wrappedZH := wrapPlain("配置说明：这是一个很长的中文路径 /Users/demo/文档与配置/项目目录，用于验证软换行对齐效果。", 24)
+	if len(wrappedZH) < 3 {
+		t.Fatalf("expected CJK paragraph to wrap, got %v", wrappedZH)
+	}
+	for _, line := range wrappedZH {
+		if w := visibleWidth(line); w > 24 {
+			t.Fatalf("wrapped CJK line width %d > 24: %q", w, line)
+		}
+	}
+}
+
+func TestFieldAndBoxExactAlignment(t *testing.T) {
+	longPath := "/Users/demo/中文工作目录/sub-project-very-long-path-exceeding-input-box/src"
+	for _, width := range []int{44, 80, 120} {
+		for _, focused := range []bool{false, true} {
+			for _, cur := range []int{0, len([]rune(longPath)) / 2, len([]rune(longPath))} {
+				f := field(longPath, "工作目录路径", cur, focused, width)
+				lines := strings.Split(f, "\n")
+				if len(lines) != 3 {
+					t.Fatalf("field should have 3 lines, got %d:\n%s", len(lines), f)
+				}
+				for i, line := range lines {
+					if got := visibleWidth(line); got != width {
+						t.Fatalf("field(width=%d focused=%v cur=%d) line %d visibleWidth=%d != %d\nline=%q\n%s", width, focused, cur, i, got, width, line, f)
+					}
+				}
+			}
+
+			emptyField := field("", "工作目录路径，比如 ~/work", 0, focused, width)
+			for i, line := range strings.Split(emptyField, "\n") {
+				if got := visibleWidth(line); got != width {
+					t.Fatalf("empty field(width=%d focused=%v) line %d visibleWidth=%d != %d\nline=%q", width, focused, i, got, width, line)
+				}
+			}
+		}
+
+		b := box("监听地址 127.0.0.1:7676\n工作区：/Users/测试/很长的路径/project/gemini-hands\nGemini 网页端：https://demo.trycloudflare.com", width)
+		for i, line := range strings.Split(b, "\n") {
+			if got := visibleWidth(line); got != width {
+				t.Fatalf("box(width=%d) line %d visibleWidth=%d != %d\nline=%q\n%s", width, i, got, width, line, b)
+			}
+		}
+	}
+}
+
+func TestResponsiveWidthAndHeightAdaptation(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	existing := &config.Config{
+		Connect: "public", ListenPort: 7676, HoldMs: 45000,
+		Workspace: "/Users/demo/工作区/project", PublicBaseURL: "https://space.example.com", Language: "zh",
+	}
+
+	assertFits := func(name string, m *Model, width, height int) {
+		t.Helper()
+		m.SetSize(width, height)
+		view := m.View()
+		lines := strings.Split(view, "\n")
+		if len(lines) > height {
+			t.Fatalf("%s (%dx%d): rendered %d lines > %d\n%s", name, width, height, len(lines), height, plain(view))
+		}
+		for i, line := range lines {
+			if got := visibleWidth(line); got > width {
+				t.Fatalf("%s (%dx%d): line %d width %d > %d: %q\n%s", name, width, height, i, got, width, plain(line), plain(view))
+			}
+		}
+	}
+
+	// Home -> Form -> Validation error -> Done across wide, standard, and narrow terminals.
+	sizes := [][2]int{{120, 40}, {80, 24}, {48, 16}}
+	for _, sz := range sizes {
+		m := NewModel(existing, false)
+		assertFits("home-zh", m, sz[0], sz[1])
+
+		m.Key("right")
+		m.Key("enter") // open form in zh
+		assertFits("form-zh-public-top", m, sz[0], sz[1])
+
+		// Focus buttons/preview (shift+tab wraps from focus 0 to focus 5) so the preview box scrolls into view.
+		m.Key("shift+tab")
+		assertFits("form-zh-public-bottom", m, sz[0], sz[1])
+
+		// Check box top bar shrinks/grows dynamically with terminal width.
+		_, wantContentW := layoutMetrics(sz[0])
+		wantTopBar := "┌" + strings.Repeat("─", wantContentW-2) + "┐"
+		if !strings.Contains(plain(m.View()), wantTopBar) {
+			t.Fatalf("form (%dx%d) missing adaptive preview box width %d:\n%s", sz[0], sz[1], wantContentW, plain(m.View()))
+		}
+
+		// Tab back to focus 0 (language) and switch to en.
+		m.Key("tab")
+		m.Key("down")
+		assertFits("form-en-public", m, sz[0], sz[1])
+	}
+
+	// Done screen fit check.
+	m := NewModel(nil, true)
+	for i := 0; i < 4; i++ {
+		m.Key("tab")
+	}
+	m.Key("right")
+	m.Key("enter")
+	for _, sz := range sizes {
+		assertFits("done-en", m, sz[0], sz[1])
+	}
+}
+
+func TestShortTerminalScrollingTracksFocus(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("en")
+	m := NewModel(nil, false)
+	m.SetSize(80, 16)
+
+	topView := plain(m.View())
+	if !strings.Contains(topView, "Configure Gemini Hands") || !strings.Contains(topView, "Save and start") {
+		t.Fatalf("short terminal must keep header and docked buttons visible:\n%s", topView)
+	}
+	if !strings.Contains(topView, "▼") {
+		t.Fatalf("short terminal should show downward scroll indicator:\n%s", topView)
+	}
+
+	// Move to public mode so the URL field appears, then Tab down to URL & buttons.
+	m.Key("tab")
+	m.Key("down")
+	m.Key("down")
+	m.Key("down")
+	for i := 0; i < 3; i++ {
+		m.Key("tab")
+	}
+	urlView := plain(m.View())
+	if !strings.Contains(urlView, "HTTPS origin that already opens in a browser") {
+		t.Fatalf("scrolling should keep focused URL field visible:\n%s", urlView)
+	}
+	if !strings.Contains(urlView, "▲") {
+		t.Fatalf("scrolled view should show upward scroll indicator:\n%s", urlView)
+	}
+
+	// Press Save with empty public URL -> error should stay visible above buttons.
+	m.Key("tab")
+	m.Key("enter")
+	errView := plain(m.View())
+	if !strings.Contains(errView, "Enter an HTTPS origin that already opens in a browser") || !strings.Contains(errView, "Save and start") {
+		t.Fatalf("validation error and buttons should both be visible in short viewport:\n%s", errView)
+	}
+}
+
+func TestFormatRawFrameUsesCRLFAndClears(t *testing.T) {
+	frame := formatRawFrame("  line1\n  line2\n  line3")
+	if !strings.HasPrefix(frame, "\033[H") {
+		t.Fatalf("expected cursor-home prefix, got %q", frame)
+	}
+	if !strings.HasSuffix(frame, "\033[K\033[J") {
+		t.Fatalf("expected clear-EOL + clear-below suffix without trailing newline, got %q", frame)
+	}
+	if strings.HasSuffix(frame, "\r\n\033[J") || strings.Contains(strings.ReplaceAll(frame, "\r\n", ""), "\n") {
+		t.Fatalf("raw frame must never emit bare LF or trailing CRLF: %q", frame)
+	}
+	if count := strings.Count(frame, "\033[K\r\n"); count != 2 {
+		t.Fatalf("expected 2 CRLF separators, got %d in %q", count, frame)
+	}
+}
+
 func plain(view string) string {
 	var b strings.Builder
 	skip := false
