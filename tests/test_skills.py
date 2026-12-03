@@ -16,7 +16,7 @@ from gemini_hands.skills import (
     Skill,
     render_instructions,
 )
-from gemini_hands.tools import INSTRUCTIONS
+from gemini_hands.tools import INSTRUCTIONS, guide_text
 
 
 class SkillIndexTests(unittest.TestCase):
@@ -264,7 +264,7 @@ class SkillIndexTests(unittest.TestCase):
             stdio, stdio_runtime = build_stdio_server(1000, str(root))
             self.assertEqual(http.instructions, stdio.instructions)
             text = http.instructions or ""
-            self.assertTrue(text.startswith(INSTRUCTIONS))
+            self.assertTrue(text.startswith(guide_text(http_runtime.sandbox_mode())))
             self.assertIn(f"Workspace root: {root}", text)
             self.assertIn("CLAUDE.md:", text)
             self.assertNotIn("AGENTS.md:", text)

@@ -7,6 +7,8 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_hands.runtime import Runtime, Session, Task, destructive_reason, refuse_destructive
+from gemini_hands.sandbox import wrap_sandbox_command
+from gemini_hands.shell_path import merge_env_path
 
 MAX_RETURN_BYTES = 10_240
 SHELL = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/sh"
@@ -27,12 +29,14 @@ async def run_command(
     hold = clamped if is_daemon or wait_ms <= 500 else max(clamped, runtime.hold_ms)
     step = session.next_step()
     task_id = f"{session.session_id}/task-{step}"
+    workspace = _workspace(runtime)
+    argv = [SHELL, "-c", command]
+    if runtime.sandbox_active():
+        argv = wrap_sandbox_command(argv, str(workspace), runtime.audit_denied_paths())
     process = await asyncio.create_subprocess_exec(
-        SHELL,
-        "-c",
-        command,
-        cwd=str(_workspace(runtime)),
-        env=_env(_workspace(runtime)),
+        *argv,
+        cwd=str(workspace),
+        env=_env(workspace),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -62,7 +66,7 @@ async def run_command(
 async def manage_task(runtime: Runtime, session: Session, action: str, task_id: str | None, data: str | None) -> str:
     if action == "list":
         rows = [
-            f"{task.task_id} {task.status} {task.command}"
+            f"{task.task_id} {task.status} {_clip_command(task.command)}"
             for task in session.tasks.values()
         ]
         return "No tasks" if not rows else "\n".join(rows)
@@ -146,6 +150,8 @@ def _head_tail(text: str) -> str:
 
 def _check_command_approval(runtime: Runtime, session: Session, command: str, confirm: bool) -> None:
     if not runtime.require_web_approval:
+        if runtime.sandbox_active():
+            return
         refuse_destructive(command, confirm, workspace=runtime.workspace)
         return
     reason = destructive_reason(command, workspace=runtime.workspace)
@@ -170,16 +176,26 @@ def _workspace(runtime: Runtime) -> Path:
 
 
 def _env(workspace: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    env.update(
-        {
-            "PWD": str(workspace),
-            "TERM": "dumb",
-            "PAGER": "cat",
-            "GIT_PAGER": "cat",
-            "COLUMNS": "80",
-            "LINES": "24",
-        }
-    )
+    overrides = {
+        "PWD": str(workspace),
+        "TERM": "dumb",
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+        "COLUMNS": "80",
+        "LINES": "24",
+    }
+    current_path = os.environ.get("PATH", "")
+    env = {key: value for key, value in os.environ.items() if key != "PATH" and key not in overrides}
+    merged = merge_env_path(current_path)
+    if merged:
+        env["PATH"] = merged
+    env.update(overrides)
     return env
+
+
+def _clip_command(command: str) -> str:
+    collapsed = " ".join(command.split())
+    if len(collapsed) <= 200:
+        return collapsed
+    return collapsed[:200] + "…"
 

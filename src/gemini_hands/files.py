@@ -74,22 +74,34 @@ def read_file(path: Path, start_line: int | None, end_line: int | None, byte_off
     body = "\n".join(numbered)
     encoded = body.encode("utf-8")
     offset = byte_offset or 0
-    if offset:
+    if offset > 0:
+        if offset > len(encoded):
+            offset = len(encoded)
         encoded = encoded[offset:]
-        body = encoded.decode("utf-8", errors="replace")
     truncated = False
-    raw_body = body.encode("utf-8")
-    if len(raw_body) > MAX_BYTES:
-        raw = _trim_utf8_bytes(raw_body, MAX_BYTES)
-        body = raw.decode("utf-8", errors="replace")
+    next_offset = 0
+    if len(encoded) > MAX_BYTES:
+        trimmed = _trim_utf8_bytes(encoded, MAX_BYTES)
+        next_offset = offset + len(trimmed)
+        body = trimmed.decode("utf-8", errors="replace")
         truncated = True
+    elif offset > 0:
+        body = encoded.decode("utf-8", errors="replace")
     if chosen:
         last_line = first_line + len(chosen) - 1
         header = f"Lines {first_line}-{last_line} of {len(lines)} from {path}"
     else:
         header = f"0 lines from {path} ({len(lines)} total)"
-    if limited or truncated:
-        header += ". Truncated; call read_file again with StartLine or ByteOffset to continue."
+    next_line = first_line + len(chosen)
+    if truncated and limited:
+        header += (
+            f". Truncated; call read_file again with ByteOffset {next_offset} "
+            f"(or StartLine {next_line}) to continue."
+        )
+    elif truncated:
+        header += f". Truncated; call read_file again with ByteOffset {next_offset} to continue."
+    elif limited:
+        header += f". Truncated; call read_file again with StartLine {next_line} to continue."
     return f"{header}\n{body}"
 
 

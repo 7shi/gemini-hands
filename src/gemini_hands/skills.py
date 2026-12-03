@@ -25,6 +25,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 MAX_SKILLS = 200
 INSTRUCTION_BUDGET = 8192
+MAX_SKILLS_JSON_BYTES = 56 * 1024
 NAME_LIMIT = 64
 DESCRIPTION_LIMIT = 160
 _FRONTMATTER_BYTES = 8192
@@ -56,16 +57,40 @@ class CapabilityIndex:
     stamp: tuple
 
     def to_json(self) -> str:
-        payload = {
-            "workspace": self.workspace,
-            "conventions": [{"name": item.name, "path": item.path} for item in self.conventions],
-            "skills": [
-                {"name": item.name, "description": item.description, "path": item.path}
-                for item in self.skills
-            ],
-            "omitted": self.omitted,
-        }
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        """Encode the index, moving a trailing run of skills into ``omitted`` to stay within 56 KB."""
+        return self.json_within(MAX_SKILLS_JSON_BYTES)
+
+    def json_within(self, limit: int) -> str:
+        out = _encode_index(self)
+        if len(out.encode("utf-8")) <= limit or not self.skills:
+            return out
+        lo, hi = 0, len(self.skills)
+        best = ""
+        while lo <= hi:
+            mid = lo + (hi - lo) // 2
+            trimmed = CapabilityIndex(
+                workspace=self.workspace,
+                conventions=self.conventions,
+                skills=self.skills[:mid],
+                omitted=self.omitted + (len(self.skills) - mid),
+                stamp=self.stamp,
+            )
+            cand = _encode_index(trimmed)
+            if len(cand.encode("utf-8")) <= limit:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best:
+            return best
+        trimmed = CapabilityIndex(
+            workspace=self.workspace,
+            conventions=self.conventions,
+            skills=(),
+            omitted=self.omitted + len(self.skills),
+            stamp=self.stamp,
+        )
+        return _encode_index(trimmed)
 
 
 def stamp(workspace: Path, allow: Allow) -> tuple:
@@ -129,7 +154,7 @@ def render_instructions(
                 f"{item.name}: {item.path} — project convention; read this file before acting.\n"
             )
     base = "".join(chunks)
-    if not index.skills:
+    if not index.skills and not index.omitted:
         return base
 
     header = "\nSkills:\n"
@@ -141,12 +166,21 @@ def render_instructions(
 
     shown: list[str] = []
     for index_in_list, line in enumerate(lines):
-        rest = len(lines) - index_in_list - 1
+        rest = len(lines) - index_in_list - 1 + index.omitted
         tail = _overflow(rest) if rest else ""
         if fits(prefix + "".join(shown) + line + tail):
             shown.append(line)
             continue
-        note = _overflow(len(lines) - index_in_list)
+        note = _overflow(len(lines) - index_in_list + index.omitted)
+        if fits(prefix + "".join(shown) + note):
+            return prefix + "".join(shown) + note
+        if fits(base + "".join(shown) + note):
+            return base + "".join(shown) + note
+        if fits(base + note):
+            return base + note
+        return base
+    if index.omitted:
+        note = _overflow(index.omitted)
         if fits(prefix + "".join(shown) + note):
             return prefix + "".join(shown) + note
         if fits(base + "".join(shown) + note):
@@ -155,6 +189,19 @@ def render_instructions(
             return base + note
         return base
     return prefix + "".join(shown)
+
+
+def _encode_index(index: CapabilityIndex) -> str:
+    payload = {
+        "workspace": index.workspace,
+        "conventions": [{"name": item.name, "path": item.path} for item in index.conventions],
+        "skills": [
+            {"name": item.name, "description": item.description, "path": item.path}
+            for item in index.skills
+        ],
+        "omitted": index.omitted,
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def sanitize_field(text: str, limit: int) -> str:

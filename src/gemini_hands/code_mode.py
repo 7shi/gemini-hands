@@ -23,7 +23,14 @@ MAX_RUNNING = 6
 MAX_DONE_EXECUTIONS = 32
 MAX_LOGS = 200
 MAX_LOG_CHARS = 2000
+MAX_LOG_TOTAL_BYTES = 8 * 1024
+MAX_RESULT_BYTES = 24 * 1024
+MAX_ERROR_BYTES = 4 * 1024
 MAX_EXECUTION_SECONDS = 120.0
+_RESULT_NOTE = (
+    "Result exceeded 24 KB and was truncated. Filter or summarize inside execute, "
+    "or write to a workspace file and read with read_file."
+)
 _STREAM_LIMIT = 10 * 1024 * 1024
 _WORKER_SCRIPT = Path(__file__).with_name("_code_worker.py")
 
@@ -47,6 +54,8 @@ class Execution:
     result: Any = None
     error: str | None = None
     logs: list[str] = field(default_factory=list)
+    log_bytes: int = 0
+    logs_truncated: bool = False
     calls: int = 0
     done: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
@@ -150,7 +159,10 @@ async def _run_isolated(runtime: Runtime, session: Session, execution: Execution
         await send_reply(reply)
 
     try:
-        await send_reply({"type": "run", "code": code})
+        tool_timeout_ms = 60_000
+        if runtime.hold_ms + 15_000 > tool_timeout_ms:
+            tool_timeout_ms = runtime.hold_ms + 15_000
+        await send_reply({"type": "run", "code": code, "tool_timeout_ms": tool_timeout_ms})
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -175,11 +187,7 @@ async def _run_isolated(runtime: Runtime, session: Session, execution: Execution
                 continue
             kind = msg.get("type")
             if kind == "log":
-                if len(execution.logs) < MAX_LOGS:
-                    line = str(msg.get("line", ""))
-                    if len(line) > MAX_LOG_CHARS:
-                        line = line[:MAX_LOG_CHARS] + "…"
-                    execution.logs.append(line)
+                _append_log(execution, str(msg.get("line", "")))
             elif kind == "call":
                 task = asyncio.create_task(handle_call(msg.get("id"), str(msg.get("name", "")), msg.get("args")))
                 call_tasks.add(task)
@@ -242,18 +250,99 @@ async def _wait(execution: Execution, yield_ms: int) -> dict[str, Any]:
     return _snapshot(execution)
 
 
+def _append_log(execution: Execution, line: str) -> None:
+    if execution.logs_truncated:
+        return
+    if len(execution.logs) >= MAX_LOGS:
+        execution.logs_truncated = True
+        return
+    if len(line) > MAX_LOG_CHARS:
+        line = line[:MAX_LOG_CHARS] + "…"
+    encoded = line.encode("utf-8")
+    if execution.log_bytes + len(encoded) > MAX_LOG_TOTAL_BYTES:
+        execution.logs_truncated = True
+        if not execution.logs:
+            remain = MAX_LOG_TOTAL_BYTES - len("…".encode("utf-8"))
+            trimmed = _trim_utf8(line, remain) + "…"
+            execution.logs.append(trimmed)
+            execution.log_bytes += len(trimmed.encode("utf-8"))
+        return
+    execution.logs.append(line)
+    execution.log_bytes += len(encoded)
+
+
 def _snapshot(execution: Execution) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "execution_id": execution.execution_id,
         "status": execution.status,
         "running": execution.status == "running",
-        "logs": execution.logs,
+        "logs": list(execution.logs),
     }
+    if execution.logs_truncated:
+        payload["logs_truncated"] = True
     if execution.status == "completed":
-        payload["result"] = execution.result
+        bounded, truncated = _truncate_result(execution.result, MAX_RESULT_BYTES)
+        payload["result"] = bounded
+        if truncated:
+            payload["truncated"] = True
+            payload["truncation_note"] = _RESULT_NOTE
     if execution.error:
-        payload["error"] = execution.error
+        payload["error"] = _cap_error(execution.error)
     return payload
+
+
+def _cap_error(text: str) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= MAX_ERROR_BYTES:
+        return text
+    remain = MAX_ERROR_BYTES - len("…".encode("utf-8"))
+    return _trim_utf8(text, remain) + "…"
+
+
+def _truncate_result(result: Any, max_bytes: int) -> tuple[Any, bool]:
+    try:
+        raw = json.dumps(result, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        raw = None
+    if raw is not None and len(raw.encode("utf-8")) <= max_bytes:
+        return result, False
+    if isinstance(result, str):
+        text = result
+    elif raw is not None:
+        text = raw
+    else:
+        text = str(result)
+    budget = max_bytes - 4
+    if budget < 0:
+        budget = 0
+    while True:
+        preview = _trim_utf8(text, budget) + "…"
+        try:
+            encoded = json.dumps(preview, ensure_ascii=False)
+        except (TypeError, ValueError):
+            encoded = None
+        if (encoded is not None and len(encoded.encode("utf-8")) <= max_bytes) or budget == 0:
+            return preview, True
+        assert encoded is not None
+        size = len(encoded.encode("utf-8"))
+        next_budget = budget * max_bytes // size if size else 0
+        if next_budget >= budget:
+            next_budget = budget - 16
+        if next_budget < 0:
+            next_budget = 0
+        budget = next_budget
+
+
+def _trim_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    end = max_bytes
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    return raw[:end].decode("utf-8", errors="ignore")
 
 
 async def _invoke(
