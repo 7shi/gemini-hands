@@ -5,30 +5,65 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	corsHeaders   = "Content-Type, MCP-Protocol-Version"
+	corsRegister  = "POST, OPTIONS"
+	corsToken     = "POST, OPTIONS"
+	corsAuthorize = "GET, POST, OPTIONS"
+	corsMetadata  = "GET, POST, OPTIONS"
 )
 
 // Routes mounts the authorization server and approval form.
 func (p *Provider) Routes(mux *http.ServeMux, resource string) {
-	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
-		base := p.ApprovalBase
+	base := p.ApprovalBase
+	metadata := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
 		writeJSON(w, map[string]any{
 			"issuer": base, "authorization_endpoint": base + "/authorize",
 			"token_endpoint": base + "/token", "registration_endpoint": base + "/register",
 			"response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"},
 			"code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"gemini-hands"},
 		})
-	})
-	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+	}
+	resourceDoc := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
 		writeJSON(w, map[string]any{
 			"resource": resource, "authorization_servers": []string{p.ApprovalBase},
 			"scopes_supported": []string{"gemini-hands"}, "bearer_methods_supported": []string{"header"},
 		})
-	})
-	mux.HandleFunc("/register", p.register)
-	mux.HandleFunc("/authorize", p.authorize)
-	mux.HandleFunc("/token", p.token)
+	}
+	mux.HandleFunc("/.well-known/oauth-authorization-server", withCORS(corsMetadata, metadata))
+	// RFC 9728: the origin-wide document and the path-aware /mcp document.
+	mux.HandleFunc("/.well-known/oauth-protected-resource", withCORS(corsMetadata, resourceDoc))
+	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", withCORS(corsMetadata, resourceDoc))
+	mux.HandleFunc("/register", withCORS(corsRegister, p.register))
+	mux.HandleFunc("/authorize", withCORS(corsAuthorize, p.authorize))
+	mux.HandleFunc("/token", withCORS(corsToken, p.token))
 	mux.HandleFunc("/oauth/approve", p.approveHTTP)
+}
+
+func withCORS(methods string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", methods)
+		w.Header().Set("Access-Control-Allow-Headers", corsHeaders)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
@@ -37,9 +72,13 @@ func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		RedirectURIs []string `json:"redirect_uris"`
-		ClientName   string   `json:"client_name"`
-		ClientID     string   `json:"client_id"`
+		RedirectURIs            []string `json:"redirect_uris"`
+		ClientName              string   `json:"client_name"`
+		ClientID                string   `json:"client_id"`
+		GrantTypes              []string `json:"grant_types"`
+		ResponseTypes           []string `json:"response_types"`
+		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+		Scope                   string   `json:"scope"`
 	}
 	if json.NewDecoder(r.Body).Decode(&body) != nil {
 		oauthErr(w, http.StatusBadRequest, "invalid_client_metadata", "body is not JSON")
@@ -55,11 +94,49 @@ func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, map[string]any{"client_id": stored.ID, "client_name": stored.Name, "redirect_uris": stored.Redirects})
+	grants := body.GrantTypes
+	if len(grants) == 0 {
+		grants = []string{"authorization_code", "refresh_token"}
+	}
+	responses := body.ResponseTypes
+	if len(responses) == 0 {
+		responses = []string{"code"}
+	}
+	method := body.TokenEndpointAuthMethod
+	if method == "" {
+		method = "client_secret_post"
+	}
+	redirects := stored.Redirects
+	if redirects == nil {
+		redirects = []string{}
+	}
+	payload := map[string]any{
+		"client_id":                  stored.ID,
+		"redirect_uris":              redirects,
+		"grant_types":                grants,
+		"response_types":             responses,
+		"token_endpoint_auth_method": method,
+		"client_id_issued_at":        time.Now().Unix(),
+	}
+	if stored.Name != "" {
+		payload["client_name"] = stored.Name
+	}
+	if body.Scope != "" {
+		payload["scope"] = body.Scope
+	}
+	if method != "none" {
+		payload["client_secret"] = secret(32)
+		payload["client_secret_expires_at"] = 0
+	}
+	writeJSONCode(w, http.StatusCreated, payload)
 }
 
 func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	q := authorizeValues(r)
 	client, ok := p.Client(q.Get("client_id"))
 	if !ok {
 		http.Error(w, "unknown client", http.StatusBadRequest)
@@ -76,6 +153,82 @@ func (p *Provider) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// authorizeValues reads GET query parameters and, for POST, form or JSON bodies.
+// Body values replace the same query key so a registered client that puts
+// client_id only in the body is not treated as unknown.
+func authorizeValues(r *http.Request) url.Values {
+	out := url.Values{}
+	for key, values := range r.URL.Query() {
+		for _, value := range values {
+			out.Add(key, value)
+		}
+	}
+	if r.Method != http.MethodPost {
+		return out
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return out
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return out
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "json") || (!strings.Contains(ct, "form") && trimmed[0] == '{') {
+		var raw map[string]any
+		if json.Unmarshal([]byte(trimmed), &raw) == nil {
+			for key, value := range raw {
+				out.Set(key, paramString(value))
+			}
+			return out
+		}
+		if strings.Contains(ct, "json") {
+			return out
+		}
+	}
+	parsed, err := url.ParseQuery(trimmed)
+	if err != nil {
+		return out
+	}
+	for key, values := range parsed {
+		if len(values) == 0 {
+			continue
+		}
+		out.Set(key, values[len(values)-1])
+	}
+	return out
+}
+
+func paramString(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case float64:
+		if typed == float64(int64(typed)) {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(typed)
+	case []any:
+		parts := make([]string, 0, len(typed))
+		for _, item := range typed {
+			parts = append(parts, paramString(item))
+		}
+		return strings.Join(parts, " ")
+	default:
+		if value == nil {
+			return ""
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return ""
+		}
+		return string(encoded)
+	}
 }
 
 func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +288,12 @@ func (p *Provider) approveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	writeJSONCode(w, http.StatusOK, v)
+}
+
+func writeJSONCode(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(v)

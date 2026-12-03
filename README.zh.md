@@ -279,6 +279,8 @@ gemini-hands version         打印版本
 gemini-hands init            用参数写一整份配置（需要 --connect）
 ```
 
+`config.json` 已经存在时，`gemini-hands serve` 直接启动，不打开设置界面。单独的 `gemini-hands` 或 `gemini-hands serve --setup` 才会打开。
+
 `stdio` 和 `serve` 还可加 `--workspace`、`--hold-ms`、`--audit-log`（或 `--no-audit-log`）、`--no-sandbox`。`serve` 还可加 `--port` 和 `--listen-host`。`gemini-hands stdio --help` 和 `gemini-hands serve --help` 会列出这些参数。`--no-sandbox` 和 `GEMINI_HANDS_NO_SANDBOX=1` 关掉操作系统沙箱，改回 Confirm / 拒绝拦截。
 
 ```bash
@@ -389,7 +391,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **Code Mode。** 一次改很多文件用 `execute`，在独立 worker 里调 `tools.*`。每次 `await tools.*` 返回 `{"text": str, "isError": bool}`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。Python 二进制把这个 worker 作为 async Python 运行，因此 `round` 和 `sleep` 接受整数的方式和 CPython 一样。Go worker 不是 CPython。它接受 worker 允许的内置函数、推导式、`for`、`try`、f-string、`def` 和 `await tools.*`。`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝。`re` 是 RE2，不支持反向引用和环视。后台任务在两次调用之间结束时，完成通知单独成一块文本，不拼进工具的 JSON 或文件正文，避免把载荷弄坏。
 
-**OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。主人密码只用于授权页。
+**OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。Go 服务读写同一份文件，包括 Python 服务写过的文件。主人密码只用于授权页。
 
 ## 本机 stdio
 

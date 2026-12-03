@@ -5,11 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/luckfu/gemini-hands/native/internal/i18n"
 )
+
+func TestDevNullIsNotATTY(t *testing.T) {
+	file, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		t.Fatal("/dev/null was not a character device; the old check would not have misfired")
+	}
+	if fileIsTerminal(file) {
+		t.Fatal("/dev/null looked like a terminal")
+	}
+}
 
 func TestStdioMCPConfigJSON(t *testing.T) {
 	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())

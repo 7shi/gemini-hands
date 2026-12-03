@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/term"
 
 	"github.com/luckfu/gemini-hands/native/internal/auth"
 	"github.com/luckfu/gemini-hands/native/internal/codemode"
@@ -102,8 +103,14 @@ func runHelp(args []string, out io.Writer) int {
 func usage(out *os.File) { fmt.Fprintln(out, i18n.T("cli.help", nil)) }
 
 func isTTY() bool {
-	info, err := os.Stdin.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	return fileIsTerminal(os.Stdin)
+}
+
+// fileIsTerminal matches Python sys.stdin.isatty. /dev/null is a character
+// device, so a ModeCharDevice check would treat it as a terminal and the
+// setup UI would then fail.
+func fileIsTerminal(f *os.File) bool {
+	return f != nil && term.IsTerminal(int(f.Fd()))
 }
 
 func runTUI(edit, startIfSaved bool, auditPath string) int {

@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/luckfu/gemini-hands/native/internal/codemode"
+	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/jsontext"
 	"github.com/luckfu/gemini-hands/native/internal/oauth"
 	"github.com/luckfu/gemini-hands/native/internal/runtime"
@@ -101,8 +103,15 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	}, &mcp.StreamableHTTPOptions{JSONResponse: true})
 	mux := http.NewServeMux()
 	var provider *oauth.Provider
+	resourceMeta := base + "/.well-known/oauth-protected-resource/mcp"
 	if remote {
-		provider = oauth.New(opt.OwnerToken, base, "", []string{base + "/mcp"})
+		endpoint := config.ResolveEndpoint(config.Config{
+			Connect:       opt.Connect,
+			ListenHost:    opt.ListenHost,
+			ListenPort:    opt.ListenPort,
+			PublicBaseURL: opt.PublicBase,
+		})
+		provider = oauth.New(opt.OwnerToken, base, filepath.Join(config.Dir(), "oauth.json"), endpoint.MCPURLs)
 		provider.Routes(mux, base+"/mcp")
 	}
 	web.NewGate(opt.OwnerToken, rt, remote).Routes(mux)
@@ -111,7 +120,7 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	})
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if remote && !bearerOK(r, provider) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+base+`/.well-known/oauth-protected-resource"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -119,6 +128,7 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	})
 	mux.HandleFunc("/mcp/", func(w http.ResponseWriter, r *http.Request) {
 		if remote && !bearerOK(r, provider) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

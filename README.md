@@ -279,6 +279,8 @@ gemini-hands version         Print the version
 gemini-hands init            Write a full config from flags (needs --connect)
 ```
 
+When `config.json` already exists, `gemini-hands serve` starts the server and skips the setup UI. A bare `gemini-hands` or `gemini-hands serve --setup` opens it.
+
 `stdio` and `serve` also take `--workspace`, `--hold-ms`, `--audit-log` (or `--no-audit-log`), and `--no-sandbox`. `serve` also takes `--port` and `--listen-host`. `gemini-hands stdio --help` and `gemini-hands serve --help` print those flags. `--no-sandbox` and `GEMINI_HANDS_NO_SANDBOX=1` turn the OS sandbox off and put the Confirm / Refuse guard back in charge.
 
 ```bash
@@ -389,7 +391,7 @@ If the server process itself only has the system `PATH` (`/usr/bin`, `/bin`, `/u
 
 **Code Mode.** Use `execute` to touch many files from one isolated worker calling `tools.*`. Each `await tools.*` returns `{"text": str, "isError": bool}`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked. The Python binary runs that worker as async Python, so `round` and `sleep` accept integers the same way CPython does. The Go worker is not CPython. It accepts the worker's safe builtins, comprehensions, `for`, `try`, f-strings, `def`, and `await tools.*`. `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected. `re` is RE2, so backreferences and look-around are not available. A background task that finishes between calls is returned as its own text block, separate from the tool's JSON or file text, so the payload stays valid.
 
-**OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The owner password is only for the approve page.
+**OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The Go server reads and writes that same file, including one written by Python. The owner password is only for the approve page.
 
 ## Local stdio
 

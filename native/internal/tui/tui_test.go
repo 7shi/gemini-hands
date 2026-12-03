@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -139,6 +140,41 @@ func TestHomeScreenEditsAndStarts(t *testing.T) {
 	m.Key("enter")
 	if !m.Done() || m.Result() == nil || !m.Result().Start || m.Result().Config.ListenPort != 7676 {
 		t.Fatalf("start from home: %#v", m.Result())
+	}
+}
+
+func TestUnknownCSIDoesNotCancelHome(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("en")
+	existing := &config.Config{
+		Connect: "local", ListenPort: 7676, HoldMs: 45000,
+		Workspace: setup.DefaultWorkspaceText(nil), Language: "en",
+	}
+	m := NewModel(existing, false)
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	go func() {
+		_, _ = writer.Write([]byte{0x1b, '[', 'I'})
+		_ = writer.Close()
+	}()
+	key, err := readKey(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == "esc" {
+		t.Fatalf("focus CSI decoded as cancel: %q", key)
+	}
+	m.Key(key)
+	if m.Done() {
+		t.Fatal("unknown CSI cancelled the home screen")
+	}
+	m.Key("esc")
+	if !m.Done() || m.Result() != nil {
+		t.Fatal("a real escape should still leave the home screen")
 	}
 }
 

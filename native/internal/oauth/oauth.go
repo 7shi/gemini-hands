@@ -9,7 +9,9 @@ import (
 	"html"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -436,31 +438,171 @@ func (p *Provider) load() {
 	if err != nil {
 		return
 	}
-	var raw struct {
-		Clients map[string]Client `json:"clients"`
-		Access  map[string]*Token `json:"access_tokens"`
-		Refresh map[string]*Token `json:"refresh_tokens"`
-	}
-	if json.Unmarshal(data, &raw) != nil {
+	// Decode each section on its own. A Python oauth.json carries extra client
+	// fields and token expires_at values that are floats, strings, or null. One
+	// bad token must not throw away the clients.
+	var root map[string]json.RawMessage
+	if json.Unmarshal(data, &root) != nil {
 		return
 	}
-	now := time.Now().Unix()
-	for id, client := range raw.Clients {
-		client.ID = id
+	p.loadClients(root["clients"])
+	p.loadTokenMap(root["access_tokens"], p.access)
+	p.loadTokenMap(root["refresh_tokens"], p.refresh)
+}
+
+func (p *Provider) loadClients(raw json.RawMessage) {
+	clients := objectMap(raw)
+	for id, blob := range clients {
+		client, ok := decodeClient(id, blob)
+		if !ok {
+			continue
+		}
 		p.clients[id] = client
 	}
-	for tok, item := range raw.Access {
-		if item != nil && item.ExpiresAt >= now {
-			item.Token = tok
-			p.access[tok] = item
+}
+
+func (p *Provider) loadTokenMap(raw json.RawMessage, dest map[string]*Token) {
+	tokens := objectMap(raw)
+	now := time.Now().Unix()
+	for key, blob := range tokens {
+		tok, ok := decodeToken(key, blob)
+		if !ok {
+			continue
+		}
+		if tok.ExpiresAt > 0 && tok.ExpiresAt < now {
+			continue
+		}
+		dest[key] = tok
+	}
+}
+
+func objectMap(raw json.RawMessage) map[string]json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var objects map[string]json.RawMessage
+	if json.Unmarshal(raw, &objects) != nil {
+		return nil
+	}
+	return objects
+}
+
+func decodeClient(id string, blob json.RawMessage) (Client, bool) {
+	var loose map[string]any
+	if json.Unmarshal(blob, &loose) != nil {
+		return Client{}, false
+	}
+	client := Client{ID: id}
+	if value, ok := loose["client_id"].(string); ok && value != "" {
+		client.ID = value
+	}
+	if value, ok := loose["client_name"].(string); ok {
+		client.Name = value
+	}
+	switch uris := loose["redirect_uris"].(type) {
+	case []any:
+		for _, item := range uris {
+			if text, ok := item.(string); ok && text != "" {
+				client.Redirects = append(client.Redirects, text)
+			}
+		}
+	case string:
+		if uris != "" {
+			client.Redirects = []string{uris}
 		}
 	}
-	for tok, item := range raw.Refresh {
-		if item != nil && item.ExpiresAt >= now {
-			item.Token = tok
-			p.refresh[tok] = item
+	if client.ID == "" {
+		return Client{}, false
+	}
+	return client, true
+}
+
+func decodeToken(key string, blob json.RawMessage) (*Token, bool) {
+	var loose map[string]json.RawMessage
+	if json.Unmarshal(blob, &loose) != nil {
+		return nil, false
+	}
+	tok := &Token{Token: key}
+	if raw, ok := loose["token"]; ok {
+		var text string
+		if json.Unmarshal(raw, &text) == nil && text != "" {
+			tok.Token = text
 		}
 	}
+	if raw, ok := loose["client_id"]; ok {
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			tok.ClientID = text
+		}
+	}
+	if raw, ok := loose["resource"]; ok {
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			tok.Resource = text
+		}
+	}
+	if raw, ok := loose["scopes"]; ok {
+		scopes, ok := decodeScopes(raw)
+		if !ok {
+			return nil, false
+		}
+		tok.Scopes = scopes
+	}
+	if raw, ok := loose["expires_at"]; ok {
+		expires, ok := decodeExpires(raw)
+		if !ok {
+			return nil, false
+		}
+		tok.ExpiresAt = expires
+	} else {
+		tok.ExpiresAt = time.Now().Unix() + refreshTTL
+	}
+	return tok, true
+}
+
+func decodeScopes(raw json.RawMessage) ([]string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, true
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list, true
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.Fields(text), true
+	}
+	return nil, false
+}
+
+// decodeExpires accepts the shapes Python's oauth.json actually contains:
+// an int, a float (including 123.0), a numeric string, an RFC3339 timestamp, or null.
+func decodeExpires(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return time.Now().Unix() + refreshTTL, true
+	}
+	var whole int64
+	if json.Unmarshal(raw, &whole) == nil {
+		return whole, true
+	}
+	var number float64
+	if json.Unmarshal(raw, &number) == nil {
+		return int64(number), true
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return 0, false
+	}
+	if whole, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return whole, true
+	}
+	if number, err := strconv.ParseFloat(text, 64); err == nil {
+		return int64(number), true
+	}
+	if stamp, err := time.Parse(time.RFC3339, text); err == nil {
+		return stamp.Unix(), true
+	}
+	return 0, false
 }
 
 func (p *Provider) saveLocked() {
@@ -473,19 +615,12 @@ func (p *Provider) saveLocked() {
 		return
 	}
 	body = append(body, '\n')
-	_ = os.MkdirAll(dirOf(p.StatePath), 0o700)
+	_ = os.MkdirAll(filepath.Dir(p.StatePath), 0o700)
 	temp := p.StatePath + ".tmp"
 	if os.WriteFile(temp, body, 0o600) != nil {
 		return
 	}
 	_ = os.Rename(temp, p.StatePath)
-}
-
-func dirOf(path string) string {
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		return path[:i]
-	}
-	return "."
 }
 
 func pkce(challenge, verifier string) bool {

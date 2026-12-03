@@ -726,6 +726,9 @@ func readKey(file *os.File) (string, error) {
 			n = copy(seq[:], seqBytes)
 		}
 		_ = file.SetReadDeadline(time.Time{})
+		if n == 0 {
+			return "esc", nil
+		}
 		s := string(seq[:n])
 		switch {
 		case strings.HasSuffix(s, "A"):
@@ -739,7 +742,8 @@ func readKey(file *os.File) (string, error) {
 		case strings.Contains(s, "Z"):
 			return "shift+tab", nil
 		default:
-			return "esc", nil
+			// Focus, mouse, and other CSI sequences are not cancel.
+			return "", nil
 		}
 	default:
 		if b < 32 {
