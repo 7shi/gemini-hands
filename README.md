@@ -22,7 +22,7 @@
 - Listens on a local port. Gemini on the web arrives through **Tailscale Funnel**, a **Cloudflare** tunnel, or your own HTTPS reverse proxy
 - Tool names and PascalCase arguments follow Antigravity / original agy (`Path`, `CommandLine`, `Confirm`)
 - HTTP serves Streamable MCP (`/mcp`) plus OAuth; a local subprocess can use `stdio` with no config
-- One HTTP process per machine. Destructive commands are refused until you `Confirm`. Sessions claim write paths
+- One HTTP process per machine. `run_command` uses an OS sandbox when this machine supports it (macOS Seatbelt or Linux bubblewrap). Without that sandbox, destructive commands are refused until you `Confirm`. Sessions claim write paths
 - UI language defaults to **English**; switch to Chinese in the setup screen or with `language=zh`
 
 ## Contents
@@ -274,8 +274,12 @@ gemini-hands stop            Stop the running HTTP server
 gemini-hands doctor          Check mode, URL, and tunnel
 gemini-hands status          Same as doctor
 gemini-hands stdio           Local subprocess; no config required
+gemini-hands help            Long help, or `help stdio` / `help serve` / `help init`
+gemini-hands version         Print the version
 gemini-hands init            Write a full config from flags (needs --connect)
 ```
+
+`stdio` and `serve` also take `--workspace`, `--hold-ms`, `--audit-log` (or `--no-audit-log`), and `--no-sandbox`. `serve` also takes `--port` and `--listen-host`. `gemini-hands stdio --help` and `gemini-hands serve --help` print those flags. `--no-sandbox` and `GEMINI_HANDS_NO_SANDBOX=1` turn the OS sandbox off and put the Confirm / Refuse guard back in charge.
 
 ```bash
 gemini-hands setup
@@ -316,6 +320,7 @@ Files live in `~/.gemini-hands/` (`GEMINI_HANDS_HOME` overrides). If only `~/.ge
 | `http.json` | Running HTTP process (written on start, removed on exit) |
 | `cloudflared.log` | trycloudflare log |
 | `tailscale.log` | Funnel log |
+| `audit.jsonl` | JSONL tool audit, mode `0600`. At 5 MiB it rotates to `audit.jsonl.1`. On by default |
 
 | Field | Meaning | Default |
 |---|---|---|
@@ -337,19 +342,19 @@ On initialize, the server adds a short index to `instructions`: the workspace ro
 
 | Tool | What it does |
 |---|---|
-| `read_file` | Read text (with 1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP images up to 5 MB |
+| `read_file` | Read text (with 1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP images up to 5 MB. A truncated reply names the next `ByteOffset` and, when the line window was also cut, the next `StartLine` |
 | `write_file` | Create or overwrite a regular file inside `workspace`. Existing files need `Overwrite` or `Append` |
 | `edit_file` | Replace exact `Target` with `Replacement` (requires unique match unless `ReplaceAll: true`) |
 | `list_dir` | List a directory |
 | `grep_search` | Search file contents; regex and case-insensitive flags |
 | `find_by_name` | Glob filenames, e.g. `*.py` |
-| `run_command` | Run zsh (falls back to `/bin/sh`) in the workspace. The Windows Go binary uses `cmd.exe /C`. Non-daemons wait; timeout returns a task id |
+| `run_command` | Run zsh (falls back to `/bin/sh`) in the workspace, inside the OS sandbox when it is active. The Windows Go binary uses `cmd.exe /C` and has no sandbox. Non-daemons wait; timeout returns a task id |
 | `manage_task` | `list` / `status` / `send_input` / `kill` background commands |
 | `execute` | Code Mode snippet calling `await tools.read_file({"Path": "…"})`. The Go worker is not CPython |
 | `poll_execution` | Wait on a running `execute` |
 | `cancel_execution` | Cancel `execute` |
-| `list_skills` | Return the workspace skill index as JSON: each `.agents/skills/*/SKILL.md` name, one-line description, and absolute path, plus `AGENTS.md` / `CLAUDE.md` when present. File bodies are not included |
-| `server_info` | Current mode and MCP URLs; does not read files |
+| `list_skills` | Return the workspace skill index as JSON: each `.agents/skills/*/SKILL.md` name, one-line description, and absolute path, plus `AGENTS.md` / `CLAUDE.md` when present. File bodies are not included. The JSON stays within 56 KB; skills that do not fit move into `omitted` |
+| `server_info` | Current mode and MCP URLs, plus `sandbox` (`seatbelt`, `bwrap`, or `none`). Does not read files |
 
 Common `run_command` fields: `CommandLine`, `toolSummary`, `WaitMsBeforeAsync`, `IsDaemon`, `Confirm`.
 
@@ -359,15 +364,30 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 **Workspace.** `workspace` (home by default) is both the starting directory for `run_command` and the directory allowlist for all file and search tools. Paths outside `workspace` (including symlinks pointing outside) and sensitive credential directories (`~/.gemini-hands`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.gemini`, `~/.config/gh`, `~/.config/gcloud`) are denied for file tools and for paths named in `run_command`.
 
-**Initialize index.** MCP `initialize` sends `instructions` that start with the tool guide, then `Workspace root:`, then `AGENTS.md` and `CLAUDE.md` when those files sit at the workspace root. Each convention line includes the absolute path and says to read the file before acting. Skills are indexed only from `<workspace>/.agents/skills/*/SKILL.md`. `.claude/skills`, `.opencode/skills`, and a top-level `skills/` directory are ignored. Each skill is one line, `name — description — path`, from YAML frontmatter. That frontmatter is untrusted: `name` and `description` are sanitized and length-limited, and file bodies are not copied into the instructions. Read a file later with `read_file`. The index is built when the server starts and kept until a convention file or `SKILL.md` mtime changes, so ordinary tool calls do not walk the skills directory again. The instruction text stays within 8 KB. The workspace root and convention files come first. If every skill does not fit, the text keeps the earliest names and ends with `… and M more skills, call list_skills`. `list_skills` returns the JSON index, at most 200 skills.
+**Initialize index.** MCP `initialize` sends `instructions` that start with the tool guide, then `Workspace root:`, then `AGENTS.md` and `CLAUDE.md` when those files sit at the workspace root. Each convention line includes the absolute path and says to read the file before acting. Skills are indexed only from `<workspace>/.agents/skills/*/SKILL.md`. `.claude/skills`, `.opencode/skills`, and a top-level `skills/` directory are ignored. Each skill is one line, `name — description — path`, from YAML frontmatter. That frontmatter is untrusted: `name` and `description` are sanitized and length-limited, and file bodies are not copied into the instructions. Read a file later with `read_file`. The index is built when the server starts and kept until a convention file or `SKILL.md` mtime changes, so ordinary tool calls do not walk the skills directory again. The instruction text stays within 8 KB. The workspace root and convention files come first. If every skill does not fit, the text keeps the earliest names and ends with `… and M more skills, call list_skills`. `list_skills` returns the JSON index, at most 200 skills, and keeps that JSON within 56 KB by counting any overflow in `omitted`.
 
 **Waiting.** Non-daemon commands wait on the server up to `holdMs` (45s default). After that you get a task id; poll with `manage_task` + `Action=status` + `TaskId`.
 
 **Session isolation.** A Gemini session that wrote a path claims it. Another session cannot write that path or a child of it.
 
-**Destructive commands.** `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. In remote mode, the owner must click **Approve once** on `/web` before retrying with `Confirm: true`; in local / stdio mode, retry with `Confirm: true` after chat confirmation.
+**Command sandbox.** On macOS, `run_command` is wrapped in Seatbelt (`sandbox-exec`) when `/usr/bin/sandbox-exec` is executable. On Linux, it is wrapped in bubblewrap when `bwrap` is on `PATH` and a short probe succeeds. `server_info` then reports `sandbox` as `seatbelt` or `bwrap`. The sandbox is not a closed container:
 
-**Code Mode.** Use `execute` to touch many files from one isolated worker calling `tools.*`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked. The Python binary runs that worker as async Python. The Go worker is not CPython. It accepts the worker's safe builtins, comprehensions, `for`, `try`, f-strings, `def`, and `await tools.*`. `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected. `re` is RE2, so backreferences and look-around are not available.
+- The workspace is writable. On Linux, `/tmp` inside the command is a fresh tmpfs (`TMPDIR=/tmp`), not the host's `/tmp`.
+- Linux bind-mounts `/` read-only, so most of the disk is still readable. The network is still allowed (`bwrap` is not started with `--unshare-net`). Writes outside the workspace fail with a read-only filesystem error. Sensitive credential directories and the audit log are masked (a directory becomes a tmpfs, a file becomes `/dev/null`).
+- macOS denies writes outside the workspace and temporary directories, and denies read/write of credential paths. It does not hide the rest of the disk.
+- Windows and any machine where Seatbelt or bubblewrap cannot run report `sandbox: none`.
+
+While the sandbox is active, local and stdio mode do not ask for `Confirm` before a destructive command. The command is attempted; only the OS restrictions above apply. Remote HTTP mode still waits for **Approve once** on `/web`, then `Confirm: true`, even when the sandbox is on. `--no-sandbox` or `GEMINI_HANDS_NO_SANDBOX=1` forces `sandbox: none`.
+
+If the server process itself only has the system `PATH` (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`), which is common for a GUI launcher, commands also inherit directories from the user's login shell. `GEMINI_HANDS_NO_LOGIN_PATH=1` skips that probe.
+
+**Destructive commands.** This guard runs when `sandbox` is `none`. `rm -rf` aimed at `/`, `/*`, `~`, `*`, recursive `chmod`/`chown`/`find -delete` on root or home, `mkfs` / `shutdown` / `reboot` / `dd`, and destructive `git` (`reset --hard`, `clean -f`, `push --force`) are refused. In remote mode, the owner must click **Approve once** on `/web` before retrying with `Confirm: true`; in local / stdio mode, retry with `Confirm: true` after chat confirmation. `Confirm` is not a way to leave the sandbox.
+
+**Audit log.** Tool calls are appended to `~/.gemini-hands/audit.jsonl` (override with `--audit-log` or `GEMINI_HANDS_AUDIT_LOG`; `off` / `none` or `--no-audit-log` disables it). Each line is JSON with `ts`, `session`, `tool`, `args`, `output`, and `isError`. The file is mode `0600`. At 5 MiB it is renamed to `audit.jsonl.1` and a new file starts. Arguments are clipped to 500 characters and output to 1500. The in-memory audit page still keeps the latest 200 calls.
+
+**Output caps.** A single tool reply is cut at 64 KB, with a note to narrow the query. `list_skills` JSON is cut earlier, at 56 KB. Code Mode keeps logs within 8 KB, a completed `result` within 24 KB, and an `error` within 4 KB. A cut result sets `truncated` and `truncation_note`; cut logs set `logs_truncated`.
+
+**Code Mode.** Use `execute` to touch many files from one isolated worker calling `tools.*`. Each `await tools.*` returns `{"text": str, "isError": bool}`. At most 64 tool calls, 6 concurrent, 120s timeout; `import`, private attributes, and `Confirm: true` are blocked. The Python binary runs that worker as async Python, so `round` and `sleep` accept integers the same way CPython does. The Go worker is not CPython. It accepts the worker's safe builtins, comprehensions, `for`, `try`, f-strings, `def`, and `await tools.*`. `class`, `with`, `match`, `yield`, walrus assignments, and decorators are rejected. `re` is RE2, so backreferences and look-around are not available. A background task that finishes between calls is returned as its own text block, separate from the tool's JSON or file text, so the payload stays valid.
 
 **OAuth.** `local` and `stdio` do not require OAuth. Remote modes enable dynamic client registration for Gemini’s Google redirect hosts and persist clients/tokens in `oauth.json` (`0600`). The owner password is only for the approve page.
 
@@ -379,7 +399,7 @@ For the Gemini app or an editor as a subprocess. No port, no config required:
 uv run gemini-hands stdio
 ```
 
-Protocol on stdout, human logs on stderr. If a config exists, `workspace` and `holdMs` are reused.
+Protocol on stdout, human logs on stderr. If a config exists, `workspace` and `holdMs` are reused. Stderr also prints the workspace, the sandbox mode, the audit log path, and a ready-to-copy `mcpServers` JSON block. HTTP startup prints the same block with the MCP URL. `gemini-hands help` prints the long command list; `help stdio` and `help serve` print flags.
 
 ## Audit page and icon
 
@@ -411,7 +431,8 @@ If the preferred port is taken by something else, the next 30 ports are tried an
 | trycloudflare timed out | `~/.gemini-hands/cloudflared.log`; the network must reach Cloudflare |
 | Config changed but behavior did not | `gemini-hands stop && gemini-hands serve` |
 | Port in use | Use the port printed at start, or `stop` then start |
-| Destructive command refused | Confirm in the chat, then retry with `Confirm: true` |
+| Destructive command refused | Sandbox is off (`server_info` says `none`). Confirm in the chat, then retry with `Confirm: true`. With Seatbelt or bubblewrap active, local mode does not ask; a write outside the workspace fails in the command itself |
+| `sandbox` is `none` on Linux | `bwrap` is missing or the probe failed (often a user-namespace restriction). Install bubblewrap, or keep the Confirm guard. `--no-sandbox` forces this on purpose |
 
 ```bash
 uv run gemini-hands doctor
@@ -426,6 +447,9 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 | `GEMINI_HANDS_HOME` | Config directory, default `~/.gemini-hands` |
 | `GEMINI_SPACE_HOME` | Same (old name) |
 | `GEMINI_HANDS_LANG` | `zh` or `en`, overrides `language` in config |
+| `GEMINI_HANDS_NO_SANDBOX` | `1` disables Seatbelt / bubblewrap and uses the Confirm guard |
+| `GEMINI_HANDS_AUDIT_LOG` | Audit JSONL path, or `off` / `none` to disable. Default `~/.gemini-hands/audit.jsonl` |
+| `GEMINI_HANDS_NO_LOGIN_PATH` | `1` skips probing the Unix login shell `PATH` for GUI launches |
 
 ## Development
 
@@ -435,7 +459,7 @@ uv run python -m unittest discover -s tests
 cd native && go test ./...
 ```
 
-Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual. The Python package is the behavioral baseline, and its release workflow still publishes `gemini-hands-*`. The Go module is `native/`, entry `native/cmd/gemini-hands`, and is published on the same GitHub Release.
+Package `gemini_hands`, entry `gemini-hands`. HTTP uses the MCP Python SDK Streamable HTTP transport. The setup UI is Textual. The Python package and the Go module implement the same tool behavior. The Python release workflow still publishes `gemini-hands-*`. The Go module is `native/`, entry `native/cmd/gemini-hands`, and is published on the same GitHub Release.
 
 ## License
 

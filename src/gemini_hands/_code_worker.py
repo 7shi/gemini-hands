@@ -140,10 +140,18 @@ class _ToolsFacade:
             setattr(self, tool_name, _call)
 
 
+_send_lock = threading.Lock()
+
+
 def _send(payload: dict[str, Any]) -> None:
-    line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
-    sys.stdout.buffer.write(line.encode("utf-8"))
-    sys.stdout.buffer.flush()
+    try:
+        line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+    except (TypeError, ValueError):
+        return
+    encoded = line.encode("utf-8")
+    with _send_lock:
+        sys.stdout.buffer.write(encoded)
+        sys.stdout.buffer.flush()
 
 
 async def _main() -> None:
@@ -152,6 +160,10 @@ async def _main() -> None:
         return
     init = json.loads(raw.decode("utf-8"))
     code = str(init.get("code", ""))
+    tool_timeout = 65.0
+    raw_timeout = init.get("tool_timeout_ms")
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+        tool_timeout = float(raw_timeout) / 1000.0
 
     loop = asyncio.get_running_loop()
     pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -180,7 +192,11 @@ async def _main() -> None:
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         pending[req_id] = future
         _send({"type": "call", "id": req_id, "name": name, "args": args})
-        response = await future
+        try:
+            response = await asyncio.wait_for(future, tool_timeout)
+        except TimeoutError as error:
+            pending.pop(req_id, None)
+            raise TimeoutError("tool call timed out") from error
         if response.get("fatal"):
             raise RuntimeError(str(response.get("text", "tool call failed")))
         return {"text": str(response.get("text", "")), "isError": bool(response.get("isError", False))}

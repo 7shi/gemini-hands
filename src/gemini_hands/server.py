@@ -4,7 +4,9 @@ import json
 
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import TextContent
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -15,11 +17,20 @@ from gemini_hands.branding import TITLE, mount_icons, server_icons
 from gemini_hands.config import Config, Endpoint, config_dir, resolve_endpoint
 from gemini_hands.oauth_provider import OwnerOAuthProvider
 from gemini_hands.runtime import Runtime
-from gemini_hands.tools import instructions, mount_tools
+from gemini_hands.tools import _read_only, finish_tool, instructions, mount_tools
 from gemini_hands.web import WebGate, mount_approval, mount_web
 
+SERVER_DESCRIPTION = "Local workspace file, search, command, and Code Mode MCP server."
 
-def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = None) -> tuple[MCPServer, Runtime]:
+
+def build_server(
+    config: Config,
+    endpoint: Endpoint,
+    runtime: Runtime | None = None,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+) -> tuple[MCPServer, Runtime]:
     base = endpoint.public_base_url or endpoint.local_base_url
     remote = endpoint.connect != "local"
     runtime = runtime or Runtime(
@@ -28,6 +39,7 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
         require_web_approval=remote,
         approval_url=f"{base}/web" if remote else None,
     )
+    _apply_runtime_policy(runtime, audit_path, disable_sandbox)
     owner = load_owner_token()
     provider = None
     auth = None
@@ -52,6 +64,7 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
+        description=SERVER_DESCRIPTION,
         instructions=instructions(runtime.workspace_root(), runtime),
         icons=server_icons(endpoint.public_base_url),
         auth_server_provider=provider,
@@ -76,17 +89,24 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
             payload["workspace"] = config.workspace
         return JSONResponse(payload)
 
-    @server.tool(name="server_info", description="Report how this machine is reachable. Does not read files or run commands.")
-    def server_info() -> str:
-        return json.dumps(
+    @server.tool(
+        name="server_info",
+        description="Report how this machine is reachable. Does not read files or run commands.",
+        annotations=_read_only("Server Info"),
+    )
+    def server_info(ctx: Context) -> str | list[TextContent]:
+        session = runtime.session(_session_id(ctx))
+        text = json.dumps(
             {
                 "connect": endpoint.connect,
                 "localMcp": f"{endpoint.local_base_url}/mcp",
                 "publicMcp": f"{endpoint.public_base_url}/mcp" if endpoint.public_base_url else None,
                 "workspace": config.workspace,
+                "sandbox": runtime.sandbox_mode(),
             },
             ensure_ascii=False,
         )
+        return finish_tool(runtime, session, "server_info", {}, text)
 
     from gemini_hands.schema_clean import clean_gemini_schema
 
@@ -96,9 +116,17 @@ def build_server(config: Config, endpoint: Endpoint, runtime: Runtime | None = N
     return server, runtime
 
 
-def http_app(config: Config, runtime: Runtime | None = None) -> tuple[Starlette, Endpoint, Runtime]:
+def http_app(
+    config: Config,
+    runtime: Runtime | None = None,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+) -> tuple[Starlette, Endpoint, Runtime]:
     endpoint = resolve_endpoint(config)
-    server, runtime = build_server(config, endpoint, runtime)
+    server, runtime = build_server(
+        config, endpoint, runtime, audit_path=audit_path, disable_sandbox=disable_sandbox,
+    )
     app = server.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
@@ -112,13 +140,13 @@ def http_app(config: Config, runtime: Runtime | None = None) -> tuple[Starlette,
     return app, endpoint, runtime
 
 
-def serve(config: Config, sock=None) -> None:
+def serve(config: Config, sock=None, *, audit_path: str = "", disable_sandbox: bool = False) -> None:
     import uvicorn
 
     from gemini_hands.i18n import apply_config_language
 
     apply_config_language(config.language)
-    app, endpoint, runtime = http_app(config)
+    app, endpoint, runtime = http_app(config, audit_path=audit_path, disable_sandbox=disable_sandbox)
     server_config = uvicorn.Config(
         app,
         host=endpoint.listen_host,
@@ -133,20 +161,37 @@ def serve(config: Config, sock=None) -> None:
         runtime.kill_all()
 
 
-def build_stdio_server(hold_ms: int, workspace: str | None = None) -> tuple[MCPServer, Runtime]:
+def build_stdio_server(
+    hold_ms: int,
+    workspace: str | None = None,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+) -> tuple[MCPServer, Runtime]:
     """Build the stdio MCP server. Does not start the transport."""
     runtime = Runtime(hold_ms, workspace)
+    _apply_runtime_policy(runtime, audit_path, disable_sandbox)
     server = MCPServer(
         name="gemini-hands",
         title=TITLE,
+        description=SERVER_DESCRIPTION,
         instructions=instructions(runtime.workspace_root(), runtime),
         icons=server_icons(None),
     )
     mount_tools(server, runtime)
 
-    @server.tool(name="server_info", description="Report that this process speaks MCP over stdin and stdout.")
-    def server_info() -> str:
-        return json.dumps({"transport": "stdio", "local": True}, ensure_ascii=False)
+    @server.tool(
+        name="server_info",
+        description="Report that this process speaks MCP over stdin and stdout.",
+        annotations=_read_only("Server Info"),
+    )
+    def server_info(ctx: Context) -> str | list[TextContent]:
+        session = runtime.session(_session_id(ctx))
+        text = json.dumps(
+            {"transport": "stdio", "local": True, "sandbox": runtime.sandbox_mode()},
+            ensure_ascii=False,
+        )
+        return finish_tool(runtime, session, "server_info", {}, text)
 
     from gemini_hands.schema_clean import clean_gemini_schema
 
@@ -155,10 +200,37 @@ def build_stdio_server(hold_ms: int, workspace: str | None = None) -> tuple[MCPS
     return server, runtime
 
 
-def serve_stdio(hold_ms: int, workspace: str | None = None) -> None:
+def serve_stdio(
+    hold_ms: int,
+    workspace: str | None = None,
+    *,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+) -> None:
     """Speak MCP on stdin and stdout. Human logs stay on stderr."""
-    server, runtime = build_stdio_server(hold_ms, workspace)
+    server, runtime = build_stdio_server(
+        hold_ms, workspace, audit_path=audit_path, disable_sandbox=disable_sandbox,
+    )
     try:
         server.run(transport="stdio")
     finally:
         runtime.kill_all()
+
+
+def _apply_runtime_policy(runtime: Runtime, audit_path: str, disable_sandbox: bool) -> None:
+    if disable_sandbox:
+        runtime.set_sandbox(False)
+    if audit_path:
+        runtime.set_audit_log(audit_path)
+
+
+def _session_id(ctx: Context) -> str:
+    try:
+        request_context = ctx.request_context
+    except (LookupError, ValueError):
+        return "stateless"
+    request = request_context.request if request_context else None
+    if request is None:
+        return "stateless"
+    raw = request.headers.get("mcp-session-id", "").strip()
+    return raw or "stateless"

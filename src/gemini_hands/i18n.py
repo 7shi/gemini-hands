@@ -9,19 +9,46 @@ DEFAULT_LANGUAGE = "en"
 _language = DEFAULT_LANGUAGE
 
 ZH: dict[str, str] = {
-    "cli.help": """给网页版 Gemini 用的本机 MCP。
+    "cli.help": """Gemini Hands — 本地工作区 MCP 服务（单进程绑定单个工作区目录）。
 
-常用:
-  gemini-hands                 打开界面（没有配置就新建，有配置就启动或修改）
-  gemini-hands setup           直接改配置
-  gemini-hands config          查看当前配置
-  gemini-hands config set workspace ~/项目
-  gemini-hands config set language=en
-  gemini-hands password        显示授权用的主人密码
-  gemini-hands url             显示网页版 Gemini 要填的地址
-  gemini-hands serve           按当前配置启动
-  gemini-hands stop            停掉正在跑的服务
-  gemini-hands doctor          检查接法和隧道
+支持 Gemini 桌面端 stdio 模式（推荐本机使用），也支持本地/远程 HTTP 模式。
+默认行为：自动注入工作区路径、AGENTS.md / CLAUDE.md、.agents/skills 索引；macOS 自动开启 Seatbelt 沙箱，Linux 自动探测并开启 bwrap 沙箱（含虚拟 /tmp，不可用时降级为命令确认拦截）。
+
+常用命令:
+  gemini-hands stdio --workspace <目录>    启动 stdio MCP 服务（适合 Gemini 桌面端 / CLI 客户端）
+  gemini-hands serve [参数]                按 ~/.gemini-hands/config.json 启动 HTTP 服务（或加 --stdio）
+  gemini-hands setup                       打开交互式配置界面
+  gemini-hands init --connect <模式>       用命令行写入配置文件（local / tailscale / cloudflare / public）
+  gemini-hands config [show|path|set]      查看或修改配置，例如: config set workspace=~/项目 language=zh
+  gemini-hands url                         显示当前 HTTP MCP 地址
+  gemini-hands password                    显示授权主人密码
+  gemini-hands stop                        停止正在运行的 HTTP 服务
+  gemini-hands doctor                      检查配置与隧道状态
+  gemini-hands version                     显示版本
+  gemini-hands help <子命令>               查看子命令详细参数（如 help stdio / help serve）
+
+提供的 13 个 MCP 工具:
+  文件/目录: read_file, write_file, edit_file, list_dir, grep_search, find_by_name
+  命令/后台: run_command, manage_task (list/status/send_input/kill)
+  代码编排:  execute, poll_execution, cancel_execution（隔离 Python 子集调用 tools.*）
+  元信息:    list_skills, server_info
+
+环境变量:
+  GEMINI_HANDS_HOME           配置与默认审计日志目录（默认 ~/.gemini-hands）
+  GEMINI_HANDS_AUDIT_LOG      审计日志路径，设为 off/none 可关闭（默认 ~/.gemini-hands/audit.jsonl）
+  GEMINI_HANDS_NO_SANDBOX=1   禁用 OS 沙箱（macOS Seatbelt / Linux bwrap），退回命令确认拦截
+  GEMINI_HANDS_NO_LOGIN_PATH=1 禁用 Unix 登录 shell PATH 自动继承
+  GEMINI_HANDS_LANG           CLI 提示语言（zh / en）
+
+MCP 客户端配置示例 (stdio):
+  {
+    "mcpServers": {
+      "gemini-hands": {
+        "command": "gemini-hands",
+        "args": ["stdio", "--workspace", "/abs/path/to/project"]
+      }
+    }
+  }
 """,
     "cli.init": "用命令行一次性写入配置",
     "cli.setup": "打开配置界面并直接进入修改",
@@ -179,19 +206,46 @@ ZH: dict[str, str] = {
 }
 
 EN: dict[str, str] = {
-    "cli.help": """Local MCP for Gemini on the web.
+    "cli.help": """Gemini Hands — local workspace MCP server (binds one workspace per process).
 
-Common:
-  gemini-hands                 Open the UI (create config if missing, or start / edit)
-  gemini-hands setup           Edit configuration
-  gemini-hands config          Show current configuration
-  gemini-hands config set workspace ~/project
-  gemini-hands config set language=zh
-  gemini-hands password        Show the owner password
-  gemini-hands url             Show the MCP URL for Gemini on the web
-  gemini-hands serve           Start using the current config
-  gemini-hands stop            Stop the running server
-  gemini-hands doctor          Check the connection mode and tunnel
+Supports stdio for Gemini Desktop / local MCP clients (recommended locally) and HTTP for local/remote web clients.
+Automatically injects workspace root, AGENTS.md / CLAUDE.md, and .agents/skills into MCP instructions, and enables OS sandboxing for run_command (macOS Seatbelt / Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).
+
+Commands:
+  gemini-hands stdio --workspace <dir>     Start stdio MCP server (for Gemini Desktop / local MCP clients)
+  gemini-hands serve [flags]               Start HTTP server from config.json (or pass --stdio)
+  gemini-hands setup                       Open interactive setup TUI
+  gemini-hands init --connect <mode>       Write config.json via CLI (local / tailscale / cloudflare / public)
+  gemini-hands config [show|path|set]      Show or edit config (e.g. config set workspace=~/project)
+  gemini-hands url                         Show HTTP MCP URL
+  gemini-hands password                    Show owner approval password
+  gemini-hands stop                        Stop running HTTP server
+  gemini-hands doctor                      Inspect config and tunnel status
+  gemini-hands version                     Print version
+  gemini-hands help <command>              Show detailed flags and examples (e.g. help stdio, help serve)
+
+Exposed 13 MCP tools:
+  Files & search: read_file, write_file, edit_file, list_dir, grep_search, find_by_name
+  Shell & tasks:  run_command, manage_task (list/status/send_input/kill)
+  Code Mode:      execute, poll_execution, cancel_execution (batch await tools.* in Python subset)
+  Metadata:       list_skills, server_info
+
+Environment variables:
+  GEMINI_HANDS_HOME            Override config directory (default ~/.gemini-hands)
+  GEMINI_HANDS_AUDIT_LOG       JSONL audit log path, or off/none (default ~/.gemini-hands/audit.jsonl)
+  GEMINI_HANDS_NO_SANDBOX=1    Disable OS sandbox (macOS Seatbelt / Linux bwrap); use static Confirm guard
+  GEMINI_HANDS_NO_LOGIN_PATH=1 Skip probing macOS/Unix login shell PATH
+  GEMINI_HANDS_LANG            CLI language (en or zh)
+
+Example MCP client config (stdio):
+  {
+    "mcpServers": {
+      "gemini-hands": {
+        "command": "gemini-hands",
+        "args": ["stdio", "--workspace", "/abs/path/to/project"]
+      }
+    }
+  }
 """,
     "cli.init": "Write configuration from the command line",
     "cli.setup": "Open the setup UI and jump to editing",

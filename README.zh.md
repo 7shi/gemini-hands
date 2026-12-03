@@ -22,7 +22,7 @@
 - 只监听本机端口。网页版 Gemini 经 **Tailscale Funnel**、**Cloudflare** 隧道或你自己的 HTTPS 反代进来
 - 工具名和 PascalCase 参数沿用 Antigravity / 原版 agy（`Path`、`CommandLine`、`Confirm`）
 - HTTP 提供 Streamable MCP（`/mcp`）和 OAuth；本机子进程可用 `stdio`，不必先配置
-- 同一台机器只跑一份 HTTP。破坏性命令默认拒绝，直到 `Confirm`。会话会认领写过的路径
+- 同一台机器只跑一份 HTTP。本机支持时，`run_command` 走操作系统沙箱（macOS Seatbelt 或 Linux bubblewrap）。没有沙箱时，破坏性命令默认拒绝，直到 `Confirm`。会话会认领写过的路径
 - 界面语言默认 **English**；设置页或 `language=zh` 可改成中文
 
 ## 目录
@@ -274,8 +274,12 @@ gemini-hands stop            停掉正在跑的 HTTP
 gemini-hands doctor          检查接法、地址、隧道
 gemini-hands status          同 doctor
 gemini-hands stdio           本机子进程，不必先配置
+gemini-hands help            长帮助，或 `help stdio` / `help serve` / `help init`
+gemini-hands version         打印版本
 gemini-hands init            用参数写一整份配置（需要 --connect）
 ```
+
+`stdio` 和 `serve` 还可加 `--workspace`、`--hold-ms`、`--audit-log`（或 `--no-audit-log`）、`--no-sandbox`。`serve` 还可加 `--port` 和 `--listen-host`。`gemini-hands stdio --help` 和 `gemini-hands serve --help` 会列出这些参数。`--no-sandbox` 和 `GEMINI_HANDS_NO_SANDBOX=1` 关掉操作系统沙箱，改回 Confirm / 拒绝拦截。
 
 ```bash
 gemini-hands setup
@@ -316,6 +320,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 | `http.json` | 正在跑的 HTTP 进程（启动时写，退出时删） |
 | `cloudflared.log` | trycloudflare 日志 |
 | `tailscale.log` | Funnel 日志 |
+| `audit.jsonl` | 工具调用的 JSONL 审计，权限 `0600`。满 5 MiB 轮转到 `audit.jsonl.1`。默认开启 |
 
 | 字段 | 含义 | 默认 |
 |---|---|---|
@@ -337,19 +342,19 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 | 工具 | 作用 |
 |---|---|
-| `read_file` | 读工作目录内文本（带 1-based 行号，单次最多 800 行 / 46080 字节）或内联 PNG/JPEG/GIF/WebP 图片（≤5MB） |
+| `read_file` | 读工作目录内文本（带 1-based 行号，单次最多 800 行 / 46080 字节）或内联 PNG/JPEG/GIF/WebP 图片（≤5MB）。被截断时，标题会写出下一次要用的 `ByteOffset`；若行窗口也截断了，还会写出下一个 `StartLine` |
 | `write_file` | 在工作目录内创建或覆盖普通文件。已存在时要 `Overwrite` 或 `Append` |
 | `edit_file` | 精确替换 `Target` 为 `Replacement`（默认要求唯一匹配，全部替换需 `ReplaceAll: true`） |
 | `list_dir` | 列目录 |
 | `grep_search` | 搜文件内容，可正则、可忽略大小写 |
 | `find_by_name` | 按 glob 找文件名，例如 `*.py` |
-| `run_command` | 在工作目录跑 zsh（无 zsh 时回退 `/bin/sh`）。Windows 上的 Go 二进制使用 `cmd.exe /C`。非守护进程会先等；超时返回 task id |
+| `run_command` | 在工作目录跑 zsh（无 zsh 时回退 `/bin/sh`），沙箱开启时包在操作系统沙箱里。Windows 上的 Go 二进制使用 `cmd.exe /C`，没有沙箱。非守护进程会先等；超时返回 task id |
 | `manage_task` | `list` / `status` / `send_input` / `kill` 后台命令 |
 | `execute` | Code Mode：一段代码里调用 `await tools.read_file({"Path": "…"})`。Go worker 不是 CPython |
 | `poll_execution` | 等还在跑的 `execute` |
 | `cancel_execution` | 取消 `execute` |
-| `list_skills` | 返回工作区技能索引 JSON：每个 `.agents/skills/*/SKILL.md` 的名字、一行描述和绝对路径，以及存在的 `AGENTS.md` / `CLAUDE.md`。不含文件正文 |
-| `server_info` | 当前接法和 MCP 地址，不读文件 |
+| `list_skills` | 返回工作区技能索引 JSON：每个 `.agents/skills/*/SKILL.md` 的名字、一行描述和绝对路径，以及存在的 `AGENTS.md` / `CLAUDE.md`。不含文件正文。JSON 控制在 56 KB 内，装不下的技能计入 `omitted` |
+| `server_info` | 当前接法和 MCP 地址，并带 `sandbox`（`seatbelt`、`bwrap` 或 `none`）。不读文件 |
 
 `run_command` 常用：`CommandLine`、`toolSummary`、`WaitMsBeforeAsync`、`IsDaemon`、`Confirm`。
 
@@ -359,15 +364,30 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **工作目录。** `workspace`（默认家目录）既是 `run_command` 的起始目录，也是所有文件与搜索工具的目录白名单。工作目录之外的路径（包括指向外部的符号链接）以及敏感凭据目录（`~/.gemini-hands`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.docker`、`~/.gemini`、`~/.config/gh`、`~/.config/gcloud`）对文件工具和 `run_command` 里写出的路径都会拒绝。
 
-**初始化索引。** MCP `initialize` 下发的 `instructions` 以工具说明开头，接着是 `Workspace root:`，然后是工作区根下存在的 `AGENTS.md` 和 `CLAUDE.md`。每一行约定都带绝对路径，并说明动手前先读。技能只索引 `<workspace>/.agents/skills/*/SKILL.md`，不扫描 `.claude/skills`、`.opencode/skills`，也不扫描工作区根下的 `skills/`。每个技能一行，格式是 `name — description — 绝对路径`，取自 YAML frontmatter。这份 frontmatter 不可信：`name` 和 `description` 会清洗并限长，文件正文不会复制进 instructions。需要全文时再用 `read_file`。索引在服务启动时构建，并一直复用到约定文件或 `SKILL.md` 的 mtime 变化，因此普通工具调用不会再次遍历技能目录。instructions 控制在 8 KB 以内。工作区根路径和约定文件排在最前。技能列不下时，保留按名称排在前面的条目，末尾加上 `… and M more skills, call list_skills`。`list_skills` 返回 JSON 索引，最多 200 个技能。
+**初始化索引。** MCP `initialize` 下发的 `instructions` 以工具说明开头，接着是 `Workspace root:`，然后是工作区根下存在的 `AGENTS.md` 和 `CLAUDE.md`。每一行约定都带绝对路径，并说明动手前先读。技能只索引 `<workspace>/.agents/skills/*/SKILL.md`，不扫描 `.claude/skills`、`.opencode/skills`，也不扫描工作区根下的 `skills/`。每个技能一行，格式是 `name — description — 绝对路径`，取自 YAML frontmatter。这份 frontmatter 不可信：`name` 和 `description` 会清洗并限长，文件正文不会复制进 instructions。需要全文时再用 `read_file`。索引在服务启动时构建，并一直复用到约定文件或 `SKILL.md` 的 mtime 变化，因此普通工具调用不会再次遍历技能目录。instructions 控制在 8 KB 以内。工作区根路径和约定文件排在最前。技能列不下时，保留按名称排在前面的条目，末尾加上 `… and M more skills, call list_skills`。`list_skills` 返回 JSON 索引，最多 200 个技能，并把 JSON 控制在 56 KB 内，装不下的部分计入 `omitted`。
 
 **等待。** 非守护命令在服务端等到结束，最长约 `holdMs`（默认 45 秒）。超时返回 task id，再用 `manage_task` + `Action=status` + `TaskId`。
 
 **会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
 
-**破坏性命令。** `rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。远程模式下必须由主人在 `/web` 审计页点击「批准一次」后再带 `Confirm: true` 重试；本机 / stdio 模式在对话确认后带 `Confirm: true` 重试。
+**命令沙箱。** macOS 上，若 `/usr/bin/sandbox-exec` 可执行，`run_command` 会包进 Seatbelt。Linux 上，若 `PATH` 里有 `bwrap` 且一次短探测成功，会包进 bubblewrap。此时 `server_info` 的 `sandbox` 为 `seatbelt` 或 `bwrap`。这不是封闭容器：
 
-**Code Mode。** 一次改很多文件用 `execute`，在独立 worker 里调 `tools.*`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。Python 二进制把这个 worker 作为 async Python 运行。Go worker 不是 CPython。它接受 worker 允许的内置函数、推导式、`for`、`try`、f-string、`def` 和 `await tools.*`。`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝。`re` 是 RE2，不支持反向引用和环视。
+- 工作目录可写。Linux 上，命令里的 `/tmp` 是一块新的 tmpfs（`TMPDIR=/tmp`），不是宿主机的 `/tmp`。
+- Linux 把 `/` 只读绑定进去，所以磁盘上大部分文件仍然可读。网络仍然可用（`bwrap` 没有 `--unshare-net`）。写工作目录之外会得到只读文件系统错误。敏感凭据目录和审计日志会被遮住（目录换成 tmpfs，文件换成 `/dev/null`）。
+- macOS 拒绝工作目录和临时目录之外的写入，并拒绝读写凭据路径。它不会把磁盘上的其他文件藏起来。
+- Windows，以及 Seatbelt 或 bubblewrap 跑不起来的机器，报告 `sandbox: none`。
+
+沙箱开着时，本机和 stdio 模式在破坏性命令之前不再要求 `Confirm`。命令会直接执行，只受上面的操作系统限制。远程 HTTP 即使开了沙箱，仍然要在 `/web` 上「批准一次」，再带 `Confirm: true`。`--no-sandbox` 或 `GEMINI_HANDS_NO_SANDBOX=1` 强制 `sandbox: none`。
+
+如果服务进程自己的 `PATH` 只有系统目录（`/usr/bin`、`/bin`、`/usr/sbin`、`/sbin`），图形界面启动时常见这样，命令还会继承用户登录 shell 里的目录。`GEMINI_HANDS_NO_LOGIN_PATH=1` 跳过这次探测。
+
+**破坏性命令。** 这条拦截只在 `sandbox` 为 `none` 时生效。`rm -rf` 打到 `/`、`/*`、`~`、`*`，根目录/家目录上的递归 `chmod`/`chown`/`find -delete`，`mkfs` / `shutdown` / `reboot` / `dd`，以及破坏性 `git`（`reset --hard`、`clean -f`、`push --force`）会先拒绝。远程模式下必须由主人在 `/web` 审计页点击「批准一次」后再带 `Confirm: true` 重试；本机 / stdio 模式在对话确认后带 `Confirm: true` 重试。`Confirm` 不能用来逃出沙箱。
+
+**审计日志。** 工具调用追加到 `~/.gemini-hands/audit.jsonl`（可用 `--audit-log` 或 `GEMINI_HANDS_AUDIT_LOG` 改路径；`off` / `none` 或 `--no-audit-log` 关闭）。每行是 JSON，字段为 `ts`、`session`、`tool`、`args`、`output`、`isError`。文件权限 `0600`。满 5 MiB 改名为 `audit.jsonl.1` 再开新文件。参数截到 500 字，输出截到 1500 字。内存里的审计页仍只留最近 200 条。
+
+**输出上限。** 单次工具回复截到 64 KB，并注明收窄查询。`list_skills` 的 JSON 更早截断，上限 56 KB。Code Mode 的日志不超过 8 KB，完成时的 `result` 不超过 24 KB，`error` 不超过 4 KB。结果被截会带 `truncated` 和 `truncation_note`；日志被截会带 `logs_truncated`。
+
+**Code Mode。** 一次改很多文件用 `execute`，在独立 worker 里调 `tools.*`。每次 `await tools.*` 返回 `{"text": str, "isError": bool}`。单次最多 64 次工具调用、最多 6 个并发、最长运行 120 秒；禁止 `import`、私有属性访问和 `Confirm: true`。Python 二进制把这个 worker 作为 async Python 运行，因此 `round` 和 `sleep` 接受整数的方式和 CPython 一样。Go worker 不是 CPython。它接受 worker 允许的内置函数、推导式、`for`、`try`、f-string、`def` 和 `await tools.*`。`class`、`with`、`match`、`yield`、海象赋值和装饰器会被拒绝。`re` 是 RE2，不支持反向引用和环视。后台任务在两次调用之间结束时，完成通知单独成一块文本，不拼进工具的 JSON 或文件正文，避免把载荷弄坏。
 
 **OAuth。** `local` 和 `stdio` 不要求 OAuth。远程接法启用动态客户端注册，并将客户端和令牌持久化在 `oauth.json`（`0600`）。主人密码只用于授权页。
 
@@ -379,7 +399,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 uv run gemini-hands stdio
 ```
 
-协议走 stdout，人看的日志在 stderr。若已有配置，会沿用 `workspace` 和 `holdMs`。
+协议走 stdout，人看的日志在 stderr。若已有配置，会沿用 `workspace` 和 `holdMs`。stderr 还会打印工作目录、沙箱模式、审计日志路径，以及一段可直接复制的 `mcpServers` JSON。HTTP 启动时也会打印同样一块，里面是 MCP 地址。`gemini-hands help` 打印长命令说明；`help stdio` 和 `help serve` 打印参数。
 
 ## 审计页和图标
 
@@ -411,7 +431,8 @@ MCP `initialize` 会带上 `title` 和 `icons`。网页版 Gemini 自定义应�
 | trycloudflare 超时 | 看 `~/.gemini-hands/cloudflared.log`；网络要能连 Cloudflare |
 | 改了配置但行为没变 | `gemini-hands stop && gemini-hands serve` |
 | 端口被占 | 看启动日志换到的端口；或 `stop` 后再启动 |
-| 破坏性命令被拒 | 对话里确认后让模型带 `Confirm: true` 再调一次 |
+| 破坏性命令被拒 | 沙箱是关的（`server_info` 为 `none`）。对话里确认后让模型带 `Confirm: true` 再调一次。Seatbelt 或 bubblewrap 开着时，本机模式不再询问；写到工作目录外会在命令自己的退出码里失败 |
+| Linux 上 `sandbox` 为 `none` | 没有 `bwrap`，或探测失败（常见是用户命名空间被限制）。安装 bubblewrap，或继续用 Confirm 拦截。`--no-sandbox` 是故意关掉 |
 
 ```bash
 uv run gemini-hands doctor
@@ -426,6 +447,9 @@ curl -sS "$(uv run gemini-hands url | sed 's|/mcp$||')/healthz"
 | `GEMINI_HANDS_HOME` | 配置目录，默认 `~/.gemini-hands` |
 | `GEMINI_SPACE_HOME` | 同上（旧名） |
 | `GEMINI_HANDS_LANG` | `zh` 或 `en`，覆盖配置里的语言 |
+| `GEMINI_HANDS_NO_SANDBOX` | 设为 `1` 时关闭 Seatbelt / bubblewrap，改用 Confirm 拦截 |
+| `GEMINI_HANDS_AUDIT_LOG` | 审计 JSONL 路径，或 `off` / `none` 关闭。默认 `~/.gemini-hands/audit.jsonl` |
+| `GEMINI_HANDS_NO_LOGIN_PATH` | 设为 `1` 时不为图形界面启动去探测 Unix 登录 shell 的 `PATH` |
 
 ## 开发
 
@@ -435,7 +459,7 @@ uv run python -m unittest discover -s tests
 cd native && go test ./...
 ```
 
-包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。Python 包是行为基线，它自己的发布工作流仍会发布 `gemini-hands-*`。Go 模块在 `native/`，入口 `native/cmd/gemini-hands`，和 Python 文件挂在同一次 GitHub Release 上。
+包名 `gemini_hands`，入口 `gemini-hands`。HTTP 用 MCP Python SDK 的 Streamable HTTP；界面用 Textual。Python 包和 Go 模块实现同一套工具行为。Python 的发布工作流仍会发布 `gemini-hands-*`。Go 模块在 `native/`，入口 `native/cmd/gemini-hands`，和 Python 文件挂在同一次 GitHub Release 上。
 
 ## 许可证
 

@@ -11,7 +11,8 @@ from mcp.server.mcpserver import MCPServer
 
 from gemini_hands.config import parse_config, resolve_endpoint
 from gemini_hands.server import build_server, build_stdio_server
-from gemini_hands.tools import INSTRUCTIONS, instructions
+from gemini_hands.runtime import Runtime
+from gemini_hands.tools import INSTRUCTIONS, guide_text, instructions
 
 
 class InstructionTests(unittest.TestCase):
@@ -19,7 +20,8 @@ class InstructionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace).resolve()
             text = instructions(root)
-            self.assertTrue(text.startswith(INSTRUCTIONS))
+            mode = Runtime(1, root).sandbox_mode()
+            self.assertTrue(text.startswith(guide_text(mode)))
             self.assertIn("configured workspace directory", INSTRUCTIONS)
             self.assertTrue(text.endswith(f"Workspace root: {root}\n"))
             self.assertEqual(text.count("Workspace root:"), 1)
@@ -59,7 +61,7 @@ class InstructionTests(unittest.TestCase):
                 with self.subTest(connect=config.connect):
                     self.assertEqual(runtime.workspace_root(), root)
                     self.assertIn(f"Workspace root: {root}", server.instructions or "")
-                    self.assertTrue((server.instructions or "").startswith(INSTRUCTIONS))
+                    self.assertTrue((server.instructions or "").startswith(guide_text(runtime.sandbox_mode())))
                     reported = json.loads(_tool_text(server, "server_info"))
                     self.assertEqual(reported["workspace"], str(root))
                     self.assertEqual(reported["connect"], config.connect)
@@ -70,9 +72,12 @@ class InstructionTests(unittest.TestCase):
             server, runtime = build_stdio_server(2000, str(root))
             self.assertEqual(runtime.workspace_root(), root)
             self.assertIn(f"Workspace root: {root}", server.instructions or "")
-            self.assertTrue((server.instructions or "").startswith(INSTRUCTIONS))
+            self.assertTrue((server.instructions or "").startswith(guide_text(runtime.sandbox_mode())))
             reported = json.loads(_tool_text(server, "server_info"))
-            self.assertEqual(reported, {"transport": "stdio", "local": True})
+            self.assertEqual(reported["transport"], "stdio")
+            self.assertIs(reported["local"], True)
+            self.assertEqual(reported["sandbox"], runtime.sandbox_mode())
+            self.assertNotIn("workspace", reported)
 
     def test_stdio_without_a_workspace_uses_the_home_root(self) -> None:
         server, runtime = build_stdio_server(45_000)

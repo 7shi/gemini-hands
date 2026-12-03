@@ -4,6 +4,7 @@ import argparse
 import atexit
 import json
 import sys
+from dataclasses import replace
 
 from gemini_hands.auth import copy_to_clipboard, ensure_owner_token, load_owner_token
 from gemini_hands.config import (
@@ -13,10 +14,18 @@ from gemini_hands.config import (
     ConfigError,
     apply_updates,
     config_path,
+    expand_workspace,
     load_config,
     parse_set_pairs,
     resolve_endpoint,
     write_config,
+)
+from gemini_hands.startup import (
+    format_http_startup,
+    format_stdio_startup,
+    resolve_audit_log,
+    resolved_command,
+    stdio_mcp_config,
 )
 from gemini_hands.doctor import doctor_report
 from gemini_hands.i18n import DEFAULT_LANGUAGE, LANGUAGES, activate_language, apply_config_language, t
@@ -49,6 +58,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("password", help=t("cli.password"))
     sub.add_parser("url", help=t("cli.url"))
     sub.add_parser("stop", help=t("cli.stop"))
+    sub.add_parser("version", help="Print version")
 
     config_parser = sub.add_parser("config", help=t("cli.config"))
     config_sub = config_parser.add_subparsers(dest="config_command")
@@ -64,11 +74,70 @@ def _parser() -> argparse.ArgumentParser:
     setter.add_argument("--hold-ms", type=int, default=None)
     setter.add_argument("--language", choices=LANGUAGES, default=None)
 
-    serve_parser = sub.add_parser("serve", help=t("cli.serve"))
+    serve_parser = sub.add_parser(
+        "serve",
+        help=t("cli.serve"),
+        description=_SERVE_DESCRIPTION,
+        epilog=_SERVE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     serve_parser.add_argument("--stdio", action="store_true", help=t("cli.serve_stdio"))
     serve_parser.add_argument("--setup", action="store_true", help=t("cli.serve_setup"))
-    sub.add_parser("stdio", help=t("cli.stdio"))
+    _add_runtime_flags(serve_parser, http=True)
+    stdio_parser = sub.add_parser(
+        "stdio",
+        help=t("cli.stdio"),
+        description=_STDIO_DESCRIPTION,
+        epilog=_stdio_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_runtime_flags(stdio_parser, http=False)
+    help_parser = sub.add_parser("help", help="Show detailed help")
+    help_parser.add_argument("topic", nargs="?", default="")
     return parser
+
+
+def _add_runtime_flags(parser: argparse.ArgumentParser, *, http: bool) -> None:
+    parser.add_argument("--workspace", default="", help="Workspace directory bound to this server (default from config.json or ~)")
+    parser.add_argument("--hold-ms", type=int, default=0, help="Wait milliseconds before returning a background task id (default 45000)")
+    parser.add_argument("--audit-log", default="", help="JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)")
+    parser.add_argument("--no-audit-log", action="store_true", help="Disable JSONL audit logging")
+    parser.add_argument("--no-sandbox", action="store_true", help="Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command")
+    if http:
+        parser.add_argument("--port", type=int, default=0, help="HTTP listen port (default 7676)")
+        parser.add_argument("--listen-host", default="", help="HTTP listen host address (default from config.json)")
+
+
+_STDIO_DESCRIPTION = """\
+Start the MCP server over stdin/stdout for Gemini Desktop or local MCP clients.
+Each server process binds a single workspace, exposes its AGENTS.md / CLAUDE.md and
+.agents/skills in MCP instructions, and isolates run_command with OS sandboxing
+(macOS Seatbelt or Linux bwrap with virtual /tmp, degrading to confirmation guard if unavailable).
+"""
+
+_SERVE_DESCRIPTION = """\
+Start the MCP HTTP server from ~/.gemini-hands/config.json (or pass --stdio).
+"""
+
+_SERVE_EPILOG = """\
+Examples:
+  gemini-hands serve --workspace /abs/path/to/project --port 7676
+  gemini-hands serve --stdio --workspace /abs/path/to/project
+"""
+
+
+def _stdio_epilog() -> str:
+    example = stdio_mcp_config(command="gemini-hands", workspace="/abs/path/to/project")
+    return f"""\
+Environment variables:
+  GEMINI_HANDS_HOME             Override config & default audit directory (~/.gemini-hands)
+  GEMINI_HANDS_AUDIT_LOG        Override audit log path, or off/none to disable
+  GEMINI_HANDS_NO_SANDBOX=1     Disable OS sandbox; use static Confirm guard
+  GEMINI_HANDS_NO_LOGIN_PATH=1  Skip probing macOS/Unix login shell PATH
+
+Example mcpServers entry:
+{example}
+"""
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -80,7 +149,9 @@ def main(argv: list[str] | None = None) -> None:
             if args.command is None and not sys.stdin.isatty():
                 parser.print_help(sys.stderr)
                 raise SystemExit(2)
-            run_tui(edit=args.command == "setup")
+            run_tui(edit=args.command == "setup", audit_path=resolve_audit_log("", False))
+        elif args.command == "help":
+            run_help(args.topic)
         elif args.command == "init":
             run_init(args)
         elif args.command in {"doctor", "status"}:
@@ -93,20 +164,36 @@ def main(argv: list[str] | None = None) -> None:
             print_urls()
         elif args.command == "stop":
             stop_server()
+        elif args.command == "version":
+            print(f"gemini-hands {_package_version()}")
         elif args.command == "config":
             run_config(args)
         elif args.command == "serve":
             if args.stdio:
-                run_stdio()
+                run_stdio(args)
             elif args.setup:
-                run_tui(edit=True, start_if_saved=True)
+                run_tui(
+                    edit=True,
+                    start_if_saved=True,
+                    audit_path=resolve_audit_log(args.audit_log, args.no_audit_log),
+                    disable_sandbox=args.no_sandbox,
+                )
             else:
-                run_serve()
+                run_serve(args)
         elif args.command == "stdio":
-            run_stdio()
+            run_stdio(args)
     except ConfigError as error:
         print(error, file=sys.stderr)
         raise SystemExit(1) from error
+
+
+def _package_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("gemini-hands")
+    except Exception:
+        return "0.1.0"
 
 
 def _use(config: Config) -> Config:
@@ -114,7 +201,72 @@ def _use(config: Config) -> Config:
     return config
 
 
-def run_tui(*, edit: bool = False, start_if_saved: bool = False) -> None:
+def run_help(topic: str) -> None:
+    topic = (topic or "").strip()
+    if topic in {"", "help"}:
+        print(t("cli.help"))
+        return
+    if topic == "stdio":
+        _stdio_only_parser().print_help()
+        return
+    if topic == "serve":
+        _serve_only_parser().print_help()
+        return
+    if topic == "init":
+        _init_only_parser().print_help()
+        return
+    if topic == "config":
+        print("Usage: gemini-hands config [show|path|set <key=value ...>]")
+        print("Examples:")
+        print("  gemini-hands config show")
+        print("  gemini-hands config path")
+        print("  gemini-hands config set workspace=~/project language=zh")
+        return
+    print(t("cli.help"))
+
+
+def _stdio_only_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gemini-hands stdio",
+        description=_STDIO_DESCRIPTION,
+        epilog=_stdio_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_runtime_flags(parser, http=False)
+    return parser
+
+
+def _serve_only_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gemini-hands serve",
+        description=_SERVE_DESCRIPTION,
+        epilog=_SERVE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--stdio", action="store_true", help=t("cli.serve_stdio"))
+    parser.add_argument("--setup", action="store_true", help=t("cli.serve_setup"))
+    _add_runtime_flags(parser, http=True)
+    return parser
+
+
+def _init_only_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gemini-hands init", description=t("cli.init"))
+    parser.add_argument("--connect", required=True, choices=CONNECT_MODES, help="Connection mode: local, tailscale, cloudflare, or public")
+    parser.add_argument("--public-url", default=None, help="Public https origin (required for public mode)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="HTTP listen port")
+    parser.add_argument("--listen-host", default=None, help="HTTP listen address")
+    parser.add_argument("--workspace", default="~", help="Workspace directory bound to this server")
+    parser.add_argument("--language", choices=LANGUAGES, default=None, help="UI/CLI language: en or zh")
+    return parser
+
+
+def run_tui(
+    *,
+    edit: bool = False,
+    start_if_saved: bool = False,
+    audit_path: str = "",
+    disable_sandbox: bool = False,
+) -> None:
     existing = None
     try:
         existing = _use(load_config())
@@ -126,7 +278,7 @@ def run_tui(*, edit: bool = False, start_if_saved: bool = False) -> None:
     _use(result.config)
     _print_saved(result)
     if result.start or start_if_saved:
-        run_http(result.config)
+        run_http(result.config, audit_path=audit_path, disable_sandbox=disable_sandbox)
 
 
 def run_init(args: argparse.Namespace) -> None:
@@ -255,13 +407,40 @@ def _validated(config: Config) -> Config:
     return parse_config(config.to_json())
 
 
-def run_stdio() -> None:
-    print(t("cli.stdio_started"), file=sys.stderr)
+def run_stdio(args: argparse.Namespace) -> None:
+    hold = 45_000
+    workspace = None
     try:
         config = _use(load_config())
-        serve_stdio(config.hold_ms, config.workspace)
+        hold = config.hold_ms
+        workspace = config.workspace
     except ConfigError:
-        serve_stdio(45_000)
+        pass
+    if args.workspace:
+        workspace = str(expand_workspace(args.workspace))
+    if args.hold_ms:
+        hold = args.hold_ms
+    audit = resolve_audit_log(args.audit_log, args.no_audit_log)
+    disable = bool(args.no_sandbox)
+    from gemini_hands.runtime import Runtime
+
+    preview = Runtime(hold, workspace)
+    if disable:
+        preview.set_sandbox(False)
+    root = str(preview.workspace_root())
+    print(
+        format_stdio_startup(
+            command=resolved_command(),
+            workspace=root,
+            hold_ms=hold,
+            audit_path=audit,
+            disable_audit=not audit,
+            disable_sandbox=disable,
+            sandbox_mode=preview.sandbox_mode(),
+        ),
+        file=sys.stderr,
+    )
+    serve_stdio(hold, workspace, audit_path=audit, disable_sandbox=disable)
 
 
 def _config_for_serve() -> Config:
@@ -297,7 +476,7 @@ def _print_password_line() -> None:
     print(t("cli.password_hint"))
 
 
-def run_http(config: Config) -> None:
+def run_http(config: Config, *, audit_path: str = "", disable_sandbox: bool = False) -> None:
     _use(config)
     live = find_running_server(config)
     if live is not None:
@@ -318,8 +497,33 @@ def run_http(config: Config) -> None:
     record_instance(bound.config)
     atexit.register(clear_instance)
     _print_listen(bound.config)
-    serve(bound.config, bound.sock)
+    endpoint = resolve_endpoint(bound.config)
+    mcp_url = endpoint.mcp_urls[-1] if endpoint.mcp_urls else f"http://127.0.0.1:{endpoint.listen_port}/mcp"
+    from gemini_hands.runtime import Runtime
+
+    preview = Runtime(bound.config.hold_ms, bound.config.workspace)
+    if disable_sandbox:
+        preview.set_sandbox(False)
+    print(format_http_startup(str(preview.workspace_root()), preview.sandbox_mode(), audit_path, mcp_url))
+    serve(bound.config, bound.sock, audit_path=audit_path, disable_sandbox=disable_sandbox)
 
 
-def run_serve() -> None:
-    run_http(_config_for_serve())
+def run_serve(args: argparse.Namespace) -> None:
+    audit = resolve_audit_log(args.audit_log, args.no_audit_log)
+    config = _apply_runtime_overrides(_config_for_serve(), args)
+    run_http(config, audit_path=audit, disable_sandbox=bool(args.no_sandbox))
+
+
+def _apply_runtime_overrides(config: Config, args: argparse.Namespace) -> Config:
+    changes: dict[str, object] = {}
+    if getattr(args, "workspace", ""):
+        changes["workspace"] = str(expand_workspace(args.workspace))
+    if getattr(args, "hold_ms", 0):
+        changes["hold_ms"] = args.hold_ms
+    if getattr(args, "port", 0):
+        changes["listen_port"] = args.port
+    if getattr(args, "listen_host", ""):
+        changes["listen_host"] = args.listen_host
+    if not changes:
+        return config
+    return replace(config, **changes)

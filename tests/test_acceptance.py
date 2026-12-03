@@ -109,13 +109,21 @@ async def _exercise(port: int, target: Path, image_path: Path, workspace: Path) 
                 "WaitMsBeforeAsync": 1000,
             })
             assert "from-shell" in _text(ran)
+            info_text = _text(await session.call_tool("server_info", {}))
+            sandbox_mode = json.loads(info_text)["sandbox"]
             refused = await session.call_tool("run_command", {
                 "CommandLine": "rm -rf /",
                 "toolSummary": "Refuse delete",
                 "WaitMsBeforeAsync": 1000,
             })
-            assert refused.is_error
-            assert "Confirm" in _text(refused)
+            if sandbox_mode == "none":
+                assert refused.is_error
+                assert "Confirm" in _text(refused)
+            else:
+                # Sandbox is on, so local mode attempts the command. `/` stays read-only.
+                assert not refused.is_error
+                assert "code 0" not in _text(refused)
+                assert sandbox_mode in {"bwrap", "seatbelt"}
 
 
 def _text(result: object) -> str:

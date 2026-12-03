@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import signal
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_hands.guard import destructive_reason, is_sensitive_path, refuse_destructive
+from gemini_hands.sandbox import backend_name, sandbox_available
 
 __all__ = ["Activity", "Approval", "Runtime", "Session", "Task", "destructive_reason", "refuse_destructive"]
 
@@ -21,6 +24,7 @@ MAX_LOCKS = 512
 MAX_APPROVALS = 64
 APPROVAL_TTL_SECONDS = 5 * 60
 SESSION_IDLE_SECONDS = 2 * 60 * 60
+MAX_AUDIT_FILE_BYTES = 5 * 1024 * 1024
 
 
 @dataclass
@@ -94,6 +98,10 @@ class Runtime:
         self._guard = threading.Lock()
         self._capability = None
         self._cap_lock = threading.Lock()
+        self._sandbox_enabled = sandbox_available()
+        self._audit_path = ""
+        self._audit_file_lock = threading.Lock()
+        self._closers: list = []
 
     def session(self, session_id: str) -> Session:
         now = time.monotonic()
@@ -105,6 +113,37 @@ class Runtime:
                 self.sessions[session_id] = found
             found.last_seen = now
             return found
+
+    def sandbox_active(self) -> bool:
+        with self._guard:
+            return self._sandbox_enabled
+
+    def set_sandbox(self, enabled: bool) -> None:
+        """Enable OS sandboxing only when this machine can actually apply it."""
+        with self._guard:
+            self._sandbox_enabled = bool(enabled) and sandbox_available()
+
+    def sandbox_mode(self) -> str:
+        if self.sandbox_active():
+            return backend_name()
+        return "none"
+
+    def set_audit_log(self, path: str) -> None:
+        with self._guard:
+            self._audit_path = path.strip()
+
+    def audit_denied_paths(self) -> list[str]:
+        with self._guard:
+            path = self._audit_path
+        if not path:
+            return []
+        return [path, path + ".1"]
+
+    def on_close(self, fn) -> None:
+        if fn is None:
+            return
+        with self._guard:
+            self._closers.append(fn)
 
     def workspace_root(self) -> Path:
         return _canonical(self.workspace.expanduser())
@@ -234,18 +273,24 @@ class Runtime:
             del session.tasks[key]
 
     def record(self, session_id: str, tool: str, args: object, output: str, is_error: bool) -> None:
+        clipped_args = _clip(args if isinstance(args, str) else repr(args), 500)
+        clipped_out = _clip(output, 1500)
         self.activity.append(
             Activity(
                 at=time.strftime("%H:%M:%S"),
                 session_id=session_id,
                 tool=tool,
-                args=_clip(repr(args), 500),
-                output=_clip(output, 1500),
+                args=clipped_args,
+                output=clipped_out,
                 is_error=is_error,
             )
         )
         if len(self.activity) > MAX_ACTIVITY:
             del self.activity[: len(self.activity) - MAX_ACTIVITY]
+        with self._guard:
+            audit_path = self._audit_path
+        if audit_path:
+            self._append_audit_line(audit_path, session_id, tool, clipped_args, clipped_out, is_error)
 
     def take_notices(self, session: Session, skip_task: str | None = None) -> str:
         """Return pending "task finished" notices once.
@@ -287,7 +332,50 @@ class Runtime:
                 done = getattr(item, "done", None)
                 if done is not None:
                     done.set()
+        with self._guard:
+            closers = list(self._closers)
+        for fn in closers:
+            fn()
         return killed
+
+    def _append_audit_line(
+        self,
+        path: str,
+        session_id: str,
+        tool: str,
+        args: str,
+        output: str,
+        is_error: bool,
+    ) -> None:
+        payload = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "session": session_id,
+            "tool": tool,
+            "args": args,
+            "output": output,
+            "isError": is_error,
+        }
+        try:
+            line = _audit_json(payload) + "\n"
+        except (TypeError, ValueError):
+            return
+        with self._audit_file_lock:
+            try:
+                directory = os.path.dirname(path) or "."
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+                try:
+                    if os.path.getsize(path) >= MAX_AUDIT_FILE_BYTES:
+                        os.replace(path, path + ".1")
+                except FileNotFoundError:
+                    pass
+                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd, line.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                os.chmod(path, 0o600)
+            except OSError:
+                return
 
     def _drop_idle_sessions(self, now: float, keep: str) -> None:
         running = {
@@ -328,6 +416,14 @@ def _is_within(path: Path, parent: Path) -> bool:
 
 
 def _clip(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
     return text[:limit] + "…"
+
+
+def _audit_json(payload: dict[str, object]) -> str:
+    """Compact JSON with the same HTML escapes as Go's encoding/json."""
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return raw.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
