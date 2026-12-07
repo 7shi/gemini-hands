@@ -394,7 +394,7 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 **等待。** 非守护命令在服务端等到结束，最长约 `holdMs`（默认 45 秒）。超时返回 task id，再用 `manage_task` + `Action=status` + `TaskId`。
 
-**会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。
+**会话隔离。** 某个 Gemini 会话写过的路径会被认领。另一个会话不能写该路径或其子路径。使用 OAuth 时，同一客户端的各个会话共享认领：Gemini 每批工具调用都会新开一个 MCP 会话且不关闭旧会话，按会话认领会挡住它自己后续的编辑。因此同一 Gemini 账号的两个对话之间不会互相阻挡。目前只有 Python 版服务器支持，Go 版尚未支持。
 
 **命令沙箱。** macOS 上会先做一次短试跑探测 `sandbox-exec` 是否可用，通过后将 `run_command` 包进 Seatbelt（若宿主桌面客户端本身已在 macOS 沙箱内导致 `sandbox_apply: Operation not permitted`，则自动降级为 `sandbox: none`，避免报错中断）。Linux 上，若 `PATH` 里有 `bwrap` 且短探测成功，会包进 bubblewrap。此时 `server_info` 的 `sandbox` 为 `seatbelt`、`bwrap` 或 `none`。这不是封闭容器：
 

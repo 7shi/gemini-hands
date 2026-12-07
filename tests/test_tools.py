@@ -70,6 +70,21 @@ class FileToolTests(unittest.TestCase):
             }))
         self.assertEqual(path.read_text(encoding="utf-8"), "a")
 
+    def test_sessions_of_the_same_client_share_claims(self) -> None:
+        path = self.root / "shared.txt"
+        first = self.runtime.session("one", "client:gemini")
+        asyncio.run(dispatch(self.runtime, first, "write_file", {"Path": str(path), "Content": "a"}))
+        later = self.runtime.session("two", "client:gemini")
+        asyncio.run(dispatch(self.runtime, later, "edit_file", {
+            "Path": str(path), "Target": "a", "Replacement": "b",
+        }))
+        self.assertEqual(path.read_text(encoding="utf-8"), "b")
+        stranger = self.runtime.session("three", "client:other")
+        with self.assertRaises(ToolError):
+            asyncio.run(dispatch(self.runtime, stranger, "write_file", {
+                "Path": str(path), "Content": "c", "Overwrite": True,
+            }))
+
     def test_os_errors_become_readable_tool_errors(self) -> None:
         path = self.root / "blocked.txt"
         denial = OSError(30, "Read-only file system", str(path))

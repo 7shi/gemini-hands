@@ -394,7 +394,7 @@ No web search, browser, cron, or sub-agent swarm. Those are out of scope.
 
 **Waiting.** Non-daemon commands wait on the server up to `holdMs` (45s default). After that you get a task id; poll with `manage_task` + `Action=status` + `TaskId`.
 
-**Session isolation.** A Gemini session that wrote a path claims it. Another session cannot write that path or a child of it.
+**Session isolation.** A Gemini session that wrote a path claims it. Another session cannot write that path or a child of it. Over OAuth, sessions of the same client share their claims: Gemini opens a new MCP session for each batch of tool calls and leaves the old ones open, so per-session claims would block its own later edits. Two conversations with the same Gemini account therefore do not block each other. The Python server does this; the Go server does not yet.
 
 **Command sandbox.** On macOS, `run_command` is wrapped in Seatbelt (`sandbox-exec`) after a short probe confirms it can apply policies (so running inside an already-sandboxed desktop app automatically falls back to `sandbox: none` instead of failing with `sandbox_apply: Operation not permitted`). On Linux, it is wrapped in bubblewrap when `bwrap` is on `PATH` and a short probe succeeds. `server_info` then reports `sandbox` as `seatbelt`, `bwrap`, or `none`. The sandbox is not a closed container:
 

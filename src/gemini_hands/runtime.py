@@ -67,6 +67,7 @@ class Session:
     tasks: dict[str, Task] = field(default_factory=dict)
     notices: list[tuple[str, str]] = field(default_factory=list)
     claims: set[Path] = field(default_factory=set)
+    owner: str = ""
     step: int = 0
     last_seen: float = field(default_factory=time.monotonic)
 
@@ -76,6 +77,10 @@ class Session:
 
     def busy(self) -> bool:
         return any(task.status == "RUNNING" for task in self.tasks.values())
+
+    def claim_owner(self) -> str:
+        """Who a claim belongs to: the authenticated client, else this session alone."""
+        return self.owner or self.session_id
 
 
 class Runtime:
@@ -106,7 +111,14 @@ class Runtime:
         self._audit_file_lock = threading.Lock()
         self._closers: list = []
 
-    def session(self, session_id: str) -> Session:
+    def session(self, session_id: str, owner: str | None = None) -> Session:
+        """Return the runtime session for an MCP session id.
+
+        owner names the authenticated client behind the request. Sessions with the same
+        owner share their write claims: Gemini opens a new MCP session for each batch of
+        tool calls within one conversation and leaves the old ones open, so claims held
+        per MCP session would block the conversation's own later edits.
+        """
         now = time.monotonic()
         with self._guard:
             self._drop_idle_sessions(now, keep=session_id)
@@ -114,6 +126,8 @@ class Runtime:
             if found is None:
                 found = Session(session_id)
                 self.sessions[session_id] = found
+            if owner:
+                found.owner = owner
             found.last_seen = now
             return found
 
@@ -227,8 +241,9 @@ class Runtime:
     def ensure_claim(self, session: Session, path: Path) -> None:
         target = _canonical(path)
         with self._guard:
+            owner = session.claim_owner()
             for other in self.sessions.values():
-                if other.session_id == session.session_id:
+                if other.session_id == session.session_id or other.claim_owner() == owner:
                     continue
                 for claimed in other.claims:
                     if target == claimed or _is_within(target, claimed) or _is_within(claimed, target):

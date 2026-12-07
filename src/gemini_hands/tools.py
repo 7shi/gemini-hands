@@ -99,7 +99,7 @@ def mount_tools(server: MCPServer, runtime: Runtime) -> None:
     ) -> str | list[TextContent | ImageContent]:
         args = {"Path": Path, "StartLine": StartLine, "EndLine": EndLine, "ByteOffset": ByteOffset}
         if StartLine is None and EndLine is None and ByteOffset is None:
-            session = runtime.session(_session_id(ctx))
+            session = runtime.session(_session_id(ctx), _client_owner(ctx))
             try:
                 image = await asyncio.to_thread(_read_allowed_image, runtime, Path)
             except OSError as error:
@@ -281,7 +281,7 @@ def mount_tools(server: MCPServer, runtime: Runtime) -> None:
         annotations=_read_only("List Workspace Skills"),
     )
     async def list_skills(ctx: Context) -> str | list[TextContent]:
-        session = runtime.session(_session_id(ctx))
+        session = runtime.session(_session_id(ctx), _client_owner(ctx))
         try:
             text = runtime.capability_index().to_json()
         except OSError as error:
@@ -418,7 +418,7 @@ def _write_or_edit(runtime: Runtime, session: Session, name: str, path: Any, arg
 
 
 async def _call(runtime: Runtime, ctx: Context, name: str, args: dict[str, Any]) -> str | list[TextContent]:
-    session = runtime.session(_session_id(ctx))
+    session = runtime.session(_session_id(ctx), _client_owner(ctx))
     try:
         text = await dispatch(runtime, session, name, args)
     except ToolError as error:
@@ -518,6 +518,20 @@ def _session_id(ctx: Context) -> str:
         return "stateless"
     raw = request.headers.get("mcp-session-id", "").strip()
     return raw or "stateless"
+
+
+def _client_owner(ctx: Context) -> str | None:
+    """Name the OAuth client that sent the request, or None without OAuth (local)."""
+    try:
+        request_context = ctx.request_context
+    except (LookupError, ValueError):
+        return None
+    request = request_context.request if request_context else None
+    if request is None:
+        return None
+    user = request.scope.get("user")
+    client_id = getattr(getattr(user, "access_token", None), "client_id", None)
+    return f"client:{client_id}" if client_id else None
 
 
 def _bool_arg(args: dict[str, Any], name: str, default: bool = False) -> bool:
