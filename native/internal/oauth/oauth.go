@@ -213,7 +213,7 @@ func (p *Provider) ApprovalPage(txn, message string) string {
 	p.prunePendingLocked()
 	item := p.pending[txn]
 	if item == nil {
-		return "<p>" + html.EscapeString(i18n.T("oauth.expired", nil)) + "</p>"
+		return "<!doctype html><meta charset=\"utf-8\"><p>" + html.EscapeString(i18n.T("oauth.expired", nil)) + "</p>"
 	}
 	label := item.Client.Name
 	if label == "" {

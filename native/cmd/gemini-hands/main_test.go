@@ -2,14 +2,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/i18n"
+	"github.com/luckfu/gemini-hands/native/internal/tunnel"
 )
 
 func TestDevNullIsNotATTY(t *testing.T) {
@@ -171,5 +175,117 @@ func TestHelpOutputsAreComplete(t *testing.T) {
 	helpBuf.Reset()
 	if code := runHelp([]string{"serve"}, &helpBuf); code != 0 || !strings.Contains(helpBuf.String(), "Usage: gemini-hands serve") {
 		t.Fatalf("runHelp serve failed: code=%d out=%s", code, helpBuf.String())
+	}
+}
+
+func TestHTTPMCPConfigWithBearerJSON(t *testing.T) {
+	raw := httpMCPConfigWithBearerJSON("https://mcp.example.com/mcp", "gh_secret_123")
+	var parsed map[string]map[string]map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, raw)
+	}
+	entry := parsed["mcpServers"]["gemini-hands"]
+	if entry["url"] != "https://mcp.example.com/mcp" {
+		t.Fatalf("unexpected url: %#v", entry)
+	}
+	headers, _ := entry["headers"].(map[string]any)
+	if headers["Authorization"] != "Bearer gh_secret_123" {
+		t.Fatalf("unexpected headers: %#v", headers)
+	}
+}
+
+func TestInitAndConfigSetCloudflareSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", home)
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	t.Setenv("HOME", home)
+
+	tok := base64.StdEncoding.EncodeToString([]byte(`{"a":"acc-init","t":"tun-init-id","s":"raw-cf-secret-xyz"}`))
+
+	origStdout := os.Stdout
+	r1, w1, _ := os.Pipe()
+	os.Stdout = w1
+	code := runInit([]string{
+		"--connect", "cloudflare",
+		"--cf-token", tok,
+		"--cf-protocol", "http2",
+		"--cf-proxy", "http://alice:proxySecret99@127.0.0.1:7890",
+		"--bearer-token", "auto",
+	})
+	_ = w1.Close()
+	os.Stdout = origStdout
+	out1, _ := io.ReadAll(r1)
+	_ = r1.Close()
+	if code != 0 {
+		t.Fatalf("init with cf flags failed: code=%d out=%s", code, string(out1))
+	}
+
+	cfg, err := config.Load()
+	if err != nil || cfg.Connect != "cloudflare" {
+		t.Fatalf("expected cloudflare config, got %+v err=%v", cfg, err)
+	}
+	settings, err := tunnel.LoadCloudflareSettings()
+	if err != nil {
+		t.Fatalf("LoadCloudflareSettings failed: %v", err)
+	}
+	if settings.TunnelID != "tun-init-id" || settings.Protocol != "http2" || !strings.HasPrefix(settings.BearerToken, "gh_") {
+		t.Fatalf("unexpected saved settings: %+v", settings)
+	}
+
+	// `config show` must not leak raw CF token, proxy password, or bearer token.
+	r2, w2, _ := os.Pipe()
+	os.Stdout = w2
+	showCode := runConfig([]string{"show"})
+	_ = w2.Close()
+	os.Stdout = origStdout
+	showOutBytes, _ := io.ReadAll(r2)
+	_ = r2.Close()
+	showOut := string(showOutBytes)
+	if showCode != 0 {
+		t.Fatalf("config show failed: %d", showCode)
+	}
+	if !strings.Contains(showOut, "tun-init-id") || !strings.Contains(showOut, "http2") {
+		t.Fatalf("config show missing expected CF summary:\n%s", showOut)
+	}
+	for _, secret := range []string{tok, settings.BearerToken, "proxySecret99"} {
+		if strings.Contains(showOut, secret) {
+			t.Fatalf("config show leaked secret %q:\n%s", secret, showOut)
+		}
+	}
+
+	// `config set cf-token=` clears token back to quick tunnel while preserving protocol.
+	if c := runConfigSet([]string{"cf-token=", "cf-proxy=", "bearer-token="}); c != 0 {
+		t.Fatalf("config set clear failed: %d", c)
+	}
+	cleared, err := tunnel.LoadCloudflareSettings()
+	if err != nil {
+		t.Fatalf("expected protocol to keep settings file: %v", err)
+	}
+	if cleared.Token != "" || cleared.Proxy != "" || cleared.BearerToken != "" || cleared.Protocol != "http2" {
+		t.Fatalf("unexpected settings after clearing: %+v", cleared)
+	}
+}
+
+func TestPrintPublicEndpointBanner(t *testing.T) {
+	var buf bytes.Buffer
+	printPublicEndpointBanner(&buf, "cloudflare", "https://abc-xyz.trycloudflare.com", "127.0.0.1", 7676, tunnel.CloudflareSettings{
+		Protocol: "http2",
+		Proxy:    "http://user:pw@127.0.0.1:7890",
+	})
+	out := buf.String()
+	for _, want := range []string{
+		"Public Domain:   abc-xyz.trycloudflare.com",
+		"Public Origin:   https://abc-xyz.trycloudflare.com",
+		"Public MCP URL:  https://abc-xyz.trycloudflare.com/mcp",
+		"Web Console:     https://abc-xyz.trycloudflare.com/web",
+		"CF Protocol:     http2",
+		"user:***@127.0.0.1:7890",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("banner missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, ":pw@") {
+		t.Fatalf("banner leaked proxy password:\n%s", out)
 	}
 }

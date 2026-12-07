@@ -14,3 +14,4 @@ wheels/
 
 # Native Go build output
 /native/bin/
+/native/internal/tunnel/embedded/cloudflared.gz

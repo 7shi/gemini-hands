@@ -223,11 +223,31 @@ For clients on this computer. No OAuth. Use it for the Gemini app, debugging, or
 
 ### cloudflare
 
-1. Install `cloudflared` and keep it on `PATH` ([downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)).
-2. Choose Cloudflare and **leave the HTTPS URL empty**.
-3. On start, `cloudflared` opens a `*.trycloudflare.com` tunnel. No Cloudflare account. If the binary is missing, `serve` prints install notes and exits — it will not install it for you.
-4. Gemini on the web must use the hostname printed **this** start.
-5. If you already have a named host, put `https://space.your.domain` in config and the server will not open trycloudflare.
+In the Go native binary, `cloudflared` is resolved from `GEMINI_HANDS_CLOUDFLARED`, an optional bundled binary (`cd native && make build-bundled`), `~/.gemini-hands/bin/cloudflared`, `PATH`, or auto-downloaded (with SHA256 verification) on `serve`:
+
+- **Quick Tunnel (`*.trycloudflare.com`, zero account)**:
+
+  ```bash
+  gemini-hands init --connect cloudflare
+  gemini-hands serve
+  ```
+
+  `serve` prints the assigned public domain and `/mcp` URL on startup. Gemini on the web must use the hostname printed **this** start.
+
+- **Named Tunnel with your own domain & token (fixed URL)**:
+
+  1. Create a tunnel in Cloudflare Zero Trust (**Networks → Tunnels**) and configure a **Public Hostname** pointing to `http://127.0.0.1:7676`.
+  2. Save the tunnel token (stored in `~/.gemini-hands/cloudflare.json` with `0600` permissions) and start:
+
+     ```bash
+     gemini-hands init --connect cloudflare --cf-token <CF_TUNNEL_TOKEN>
+     # Or update anytime via:
+     gemini-hands config set cf-token=<CF_TUNNEL_TOKEN> cf-protocol=http2 bearer-token=auto
+     gemini-hands serve
+     ```
+
+- **Restricted networks & standard MCP clients**: `init`, `config set`, and `serve` also support `--protocol auto|http2|quic` (`GEMINI_HANDS_TUNNEL_PROTOCOL`), `--proxy <url>` (`GEMINI_HANDS_TUNNEL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`), and `--bearer-token <token|auto>` (constant-time Bearer auth accepted alongside OAuth 2.1). Clear a saved token anytime with `gemini-hands config set cf-token=` to return to `trycloudflare`.
+- **External daemon**: If you run `cloudflared` separately outside Gemini Hands, leave `--cf-token` unset and set `publicBaseUrl` to `https://space.your.domain` so `serve` does not start another `cloudflared`.
 
 A Named Tunnel that forwards HTTPS to `http://127.0.0.1:7676` still sends the public hostname in `Host`. The Go server listens on loopback, and the MCP SDK answers a non-loopback Host on that connection with HTTP 403. Putting the public origin in config (this step) allowlists that hostname and port 443 only; every other non-loopback Host is still rejected. The Python server already allowlists the same hostname.
 

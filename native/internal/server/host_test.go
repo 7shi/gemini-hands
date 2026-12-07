@@ -175,3 +175,76 @@ func postMCP(t *testing.T, client *http.Client, endpoint, token, host string) *h
 	}
 	return resp
 }
+
+func TestMCPPublicHostWithStaticBearer(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", home)
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	root := t.TempDir()
+	const staticToken = "static-secret-token"
+	handler := HandlerWith(runtime.New(1000, root), Options{
+		Connect:     "cloudflare",
+		PublicBase:  "https://space.example",
+		ListenHost:  "127.0.0.1",
+		ListenPort:  7676,
+		OwnerToken:  "owner-password-ok",
+		BearerToken: staticToken,
+		Workspace:   root,
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	client := ts.Client()
+	allowed := []string{"space.example", "space.example:443", ""}
+	for _, endpoint := range []string{ts.URL + "/mcp", ts.URL + "/mcp/"} {
+		for _, host := range allowed {
+			resp := postMCP(t, client, endpoint, staticToken, host)
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || strings.Contains(string(body), "invalid Host") {
+				t.Fatalf("endpoint %s host %q with static bearer status %d body %s", endpoint, host, resp.StatusCode, body)
+			}
+		}
+	}
+	for _, host := range []string{"evil.example", "space.example.evil", "space.example:444"} {
+		resp := postMCP(t, client, ts.URL+"/mcp", staticToken, host)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "invalid Host") {
+			t.Fatalf("disallowed host %q with static bearer status %d body %s", host, resp.StatusCode, body)
+		}
+	}
+
+	// Missing or invalid Bearer token must be rejected with 401 before MCP handling.
+	for _, badToken := range []string{"", "wrong-token"} {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if badToken != "" {
+			req.Header.Set("Authorization", "Bearer "+badToken)
+		}
+		req.Host = "space.example"
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("token %q on space.example expected 401, got %d", badToken, resp.StatusCode)
+		}
+		if www := resp.Header.Get("WWW-Authenticate"); !strings.HasPrefix(www, "Bearer ") {
+			t.Fatalf("token %q expected Bearer WWW-Authenticate, got %q", badToken, www)
+		}
+	}
+
+	// OAuth access token must continue to succeed on the configured public Host alongside static Bearer.
+	oauthToken := ownerAccessToken(t, ts.URL)
+	oauthResp := postMCP(t, client, ts.URL+"/mcp", oauthToken, "space.example")
+	oauthBody, _ := io.ReadAll(oauthResp.Body)
+	oauthResp.Body.Close()
+	if oauthResp.StatusCode == http.StatusUnauthorized || oauthResp.StatusCode == http.StatusForbidden || strings.Contains(string(oauthBody), "invalid Host") {
+		t.Fatalf("oauth token on space.example status %d body %s", oauthResp.StatusCode, oauthBody)
+	}
+}

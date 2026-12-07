@@ -10,6 +10,7 @@ import (
 
 	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/i18n"
+	"github.com/luckfu/gemini-hands/native/internal/tunnel"
 )
 
 // Modes is the connection order used by the setup screen.
@@ -48,7 +49,7 @@ func ModeGuide(connect string, port int, language string) string {
 		return i18n.TLang(language, "guide.tailscale", map[string]any{"missing": missing, "port": port, "listen": listen})
 	case "cloudflare":
 		missing := ""
-		if _, err := exec.LookPath("cloudflared"); err != nil {
+		if cf := tunnel.FindCloudflared(); cf.Path == "" {
 			missing = i18n.TLang(language, "guide.missing_cloudflared", nil)
 		}
 		return i18n.TLang(language, "guide.cloudflare", map[string]any{"missing": missing, "listen": listen})

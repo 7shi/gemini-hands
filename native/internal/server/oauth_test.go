@@ -157,3 +157,56 @@ func TestLocalSkipsOAuth(t *testing.T) {
 		t.Fatal("local /mcp required a bearer token")
 	}
 }
+
+func TestStaticBearerTokenAlongsideOAuth(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	root := t.TempDir()
+	staticTok := "gh_test_static_bearer_token_123456"
+	handler := HandlerWith(runtime.New(1000, root), Options{
+		Connect:     "cloudflare",
+		PublicBase:  "https://mcp.example.com",
+		ListenHost:  "127.0.0.1",
+		ListenPort:  8766,
+		OwnerToken:  "owner-password-ok",
+		BearerToken: staticTok,
+		Workspace:   root,
+	})
+
+	// Missing Authorization header -> 401 with OAuth resource metadata challenge
+	unauth := httptest.NewRecorder()
+	handler.ServeHTTP(unauth, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`)))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauth.Code)
+	}
+	if !strings.Contains(unauth.Header().Get("WWW-Authenticate"), "https://mcp.example.com/.well-known/oauth-protected-resource/mcp") {
+		t.Fatalf("missing resource_metadata in WWW-Authenticate: %q", unauth.Header().Get("WWW-Authenticate"))
+	}
+
+	// Wrong Bearer token -> 401
+	wrong := httptest.NewRecorder()
+	wrongReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	wrongReq.Header.Set("Authorization", "Bearer wrong-token")
+	handler.ServeHTTP(wrong, wrongReq)
+	if wrong.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", wrong.Code)
+	}
+
+	// Valid static Bearer token -> passes auth gate (reaches MCP handler)
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
+	okReq.Header.Set("Authorization", "Bearer "+staticTok)
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Accept", "application/json, text/event-stream")
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code == http.StatusUnauthorized {
+		t.Fatalf("static Bearer token was rejected: %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	// server_info reports cloudflare connect and publicMcp
+	info := httpInfo(runtime.New(1000, root), "cloudflare", "https://mcp.example.com", "127.0.0.1", 8766)
+	if !strings.Contains(info, `"connect":"cloudflare"`) || !strings.Contains(info, `"publicMcp":"https://mcp.example.com/mcp"`) {
+		t.Fatalf("unexpected httpInfo: %s", info)
+	}
+}

@@ -223,11 +223,31 @@ Gemini Hands 始终只监听本机（`public` 听 `0.0.0.0`）。远程接法把
 
 ### cloudflare
 
-1. 安装 `cloudflared` 并保证在 `PATH` 里（[下载](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)）。
-2. 选 Cloudflare，https 地址**留空**。
-3. 启动时开通 `*.trycloudflare.com`。不需要 Cloudflare 账号。找不到命令会打印说明并退出，不会代为安装。
-4. 网页版 Gemini 必须用**这次启动打印的**主机名。
-5. 已有固定域名时，把 `https://space.你的域名` 写入配置，服务不会再开 trycloudflare。
+Go 原生版本已集成 `cloudflared` 管理：启动时会依次查找 `GEMINI_HANDS_CLOUDFLARED`、构建时可选内嵌二进制（`cd native && make build-bundled`）、`~/.gemini-hands/bin/cloudflared`、`PATH`，均未命中时自动下载官方版本并校验 SHA256：
+
+- **临时隧道（`*.trycloudflare.com`，免账号）**：
+
+  ```bash
+  gemini-hands init --connect cloudflare
+  gemini-hands serve
+  ```
+
+  启动后会醒目打印分配到的公网域名与 `/mcp` 地址；网页版 Gemini 必须使用**这次启动打印的**主机名。
+
+- **固定域名 + Cloudflare Tunnel Token（长期稳定地址）**：
+
+  1. 在 Cloudflare Zero Trust（**Networks → Tunnels**）建好隧道并配置 **Public Hostname** 指向 `http://127.0.0.1:7676`。
+  2. 用现有命令写入 Token（安全保存在 `0600` 权限的 `~/.gemini-hands/cloudflare.json`，不混入 `config.json`）并启动：
+
+     ```bash
+     gemini-hands init --connect cloudflare --cf-token <CF_TUNNEL_TOKEN>
+     # 也可以随时用 config set 增改或清空：
+     gemini-hands config set cf-token=<CF_TUNNEL_TOKEN> cf-protocol=http2 bearer-token=auto
+     gemini-hands serve
+     ```
+
+- **受限网络与通用 MCP 客户端**：`init`、`config set`、`serve` 均支持 `--protocol auto|http2|quic`（`GEMINI_HANDS_TUNNEL_PROTOCOL`）、`--proxy <url>`（`GEMINI_HANDS_TUNNEL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）与 `--bearer-token <token|auto>`（在保留 OAuth 2.1 的同时支持静态 Bearer Token）。执行 `gemini-hands config set cf-token=` 即可清除 Token 退回临时隧道。
+- **外部手动隧道**：若你在外部自行运行了 `cloudflared`，不设 `--cf-token` 并把 `https://space.你的域名` 写入 `publicBaseUrl` 后，`serve` 不会再重复拉起 `cloudflared`。
 
 Named Tunnel 把 HTTPS 转到 `http://127.0.0.1:7676` 时，`Host` 仍是公网主机名。Go 服务听在回环地址上，MCP SDK 对这种连接上的非回环 Host 返回 HTTP 403。把公网根地址写入配置（本步）后，只放行这个主机名和 443 端口，其它非回环 Host 仍然拒绝。Python 服务本来就会放行配置里的这个主机名。
 

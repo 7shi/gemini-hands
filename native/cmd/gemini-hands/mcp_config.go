@@ -78,6 +78,23 @@ func httpMCPConfigJSON(mcpURL string) string {
 	return marshalPrettyJSON(payload)
 }
 
+func httpMCPConfigWithBearerJSON(mcpURL, bearerToken string) string {
+	if strings.TrimSpace(bearerToken) == "" {
+		return httpMCPConfigJSON(mcpURL)
+	}
+	payload := map[string]any{
+		"mcpServers": map[string]any{
+			"gemini-hands": map[string]any{
+				"url": mcpURL,
+				"headers": map[string]any{
+					"Authorization": "Bearer " + bearerToken,
+				},
+			},
+		},
+	}
+	return marshalPrettyJSON(payload)
+}
+
 func formatStdioStartup(opts stdioStartupOptions) string {
 	auditLabel := opts.AuditPath
 	if auditLabel == "" {

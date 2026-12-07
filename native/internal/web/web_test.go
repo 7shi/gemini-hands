@@ -1,11 +1,14 @@
 package web
 
 import (
+	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/luckfu/gemini-hands/native/internal/i18n"
 	"github.com/luckfu/gemini-hands/native/internal/runtime"
 )
 
@@ -78,5 +81,107 @@ func TestPNGIs512(t *testing.T) {
 	height := int(data[20])<<24 | int(data[21])<<16 | int(data[22])<<8 | int(data[23])
 	if width != 512 || height != 512 {
 		t.Fatalf("size %dx%d", width, height)
+	}
+}
+
+func TestWebConsoleMatchesPythonLayoutAndControls(t *testing.T) {
+	i18n.Set("zh")
+	defer i18n.Set("en")
+
+	rt := runtime.New(1000, t.TempDir())
+	rt.SetSandbox(false)
+	defer rt.KillAll()
+
+	gate := NewGate("secret-pw", rt, false)
+	mux := http.NewServeMux()
+	gate.Routes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar}
+
+	loginResp, err := client.Post(ts.URL+"/web/login", "application/x-www-form-urlencoded", strings.NewReader("owner_token=secret-pw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginBody, _ := io.ReadAll(loginResp.Body)
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login status %d: %s", loginResp.StatusCode, loginBody)
+	}
+
+	// Empty state should include CSS styles, idle text, and no-approvals notice.
+	initial := string(loginBody)
+	for _, want := range []string{
+		"<style>body{font:14px sans-serif;margin:24px}",
+		i18n.T("web.no_approvals", nil),
+		i18n.T("web.idle", nil),
+		i18n.T("web.title", nil),
+	} {
+		if !strings.Contains(initial, want) {
+			t.Fatalf("initial /web missing %q in:\n%s", want, initial)
+		}
+	}
+
+	// Request an approval and spawn a background command.
+	item := rt.RequestApproval("session-abcdef123456", "rm -rf build", "destructive test")
+	sess := rt.Session("session-abcdef123456")
+	if _, runErr := runtime.RunCommand(rt, sess, "sleep 30", true, 500, false); runErr != nil {
+		t.Fatal(runErr)
+	}
+
+	resp, err := client.Get(ts.URL + "/web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	body := string(bodyBytes)
+
+	for _, want := range []string{
+		"border:1px solid #d99;background:#fff8f8",
+		"action='/web/approve'",
+		"action='/web/deny'",
+		i18n.T("web.approve", nil),
+		i18n.T("web.deny", nil),
+		"action='/web/kill'",
+		"sleep 30",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/web missing %q in:\n%s", want, body)
+		}
+	}
+
+	// Deny removes the pending approval.
+	denyResp, err := client.Post(ts.URL+"/web/deny", "application/x-www-form-urlencoded", strings.NewReader("approval_id="+item.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyBody, _ := io.ReadAll(denyResp.Body)
+	denyResp.Body.Close()
+	if strings.Contains(string(denyBody), item.ID) {
+		t.Fatalf("expected /web/deny to remove approval %s", item.ID)
+	}
+
+	// Kill stops the running task.
+	tasks := rt.RunningTasks()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 running task before kill, got %d", len(tasks))
+	}
+	killResp, err := client.Post(ts.URL+"/web/kill", "application/x-www-form-urlencoded", strings.NewReader("task_id="+tasks[0].ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	killBody, _ := io.ReadAll(killResp.Body)
+	killResp.Body.Close()
+	if len(rt.RunningTasks()) != 0 {
+		t.Fatalf("expected 0 running tasks after /web/kill, got %d", len(rt.RunningTasks()))
+	}
+	if !strings.Contains(string(killBody), i18n.T("web.idle", nil)) {
+		t.Fatalf("expected idle message after /web/kill, got:\n%s", killBody)
 	}
 }

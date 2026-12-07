@@ -381,6 +381,36 @@ func approveCommand(rt *Runtime, session *Session, command string, confirm bool)
 	return ApprovalError(reason, approval.ID, where, command)
 }
 
+// RunningTask describes an in-flight background command shown on the web console.
+type RunningTask struct {
+	ID      string
+	Command string
+}
+
+// RunningTasks lists active background commands sorted by ID.
+func (rt *Runtime) RunningTasks() []RunningTask {
+	rt.mu.Lock()
+	var tasks []*Task
+	for _, session := range rt.sessions {
+		for _, item := range session.tasks {
+			tasks = append(tasks, item)
+		}
+	}
+	rt.mu.Unlock()
+
+	var out []RunningTask
+	for _, item := range tasks {
+		status, _, _ := item.snapshot()
+		if status == "RUNNING" {
+			out = append(out, RunningTask{ID: item.ID, Command: item.Command})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // KillByID stops a background command from any session. The audit page uses this.
 func KillByID(rt *Runtime, id string) bool {
 	rt.mu.Lock()

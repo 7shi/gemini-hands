@@ -1,21 +1,20 @@
-// Package tui is the terminal setup screen. The layout follows the Python
-// Textual app: a home screen, a form with the same fields and validation, and
-// a done screen after save-only.
+// Package tui is the terminal setup screen built with Bubble Tea and Lip Gloss.
+// The layout follows the Python Textual app: a home screen, a form with the same
+// fields and validation, and a done screen after save-only.
 package tui
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
-	"unicode/utf8"
 
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/term"
 
 	"github.com/luckfu/gemini-hands/native/internal/auth"
@@ -30,17 +29,14 @@ const (
 	scrDone
 )
 
-// Model is the setup screen. Tests drive it with Key and read View.
+// Model is the setup screen implementing tea.Model. Tests drive it with Key or Update and read View.
 type Model struct {
 	screens      []int
 	existing     *config.Config
 	language     string
 	langIndex    int
 	mode         int
-	port         string
-	workspace    string
-	url          string
-	cursors      [3]int
+	inputs       [3]textinput.Model
 	focus        int
 	button       int
 	errText      string
@@ -54,11 +50,24 @@ type Model struct {
 	height       int
 	scrollTop    int
 	scrollManual bool
+	renderer     *lipgloss.Renderer
+	hitBoxes     []hitBox
 }
 
 // NewModel builds the screen the Python app would push first.
 func NewModel(existing *config.Config, edit bool) *Model {
-	m := &Model{existing: existing, hold: config.DefaultHold, language: i18n.Current()}
+	r := lipgloss.DefaultRenderer()
+	m := &Model{
+		existing: existing,
+		hold:     config.DefaultHold,
+		language: i18n.Current(),
+		renderer: r,
+		inputs: [3]textinput.Model{
+			newConfiguredInput(r, 16),
+			newConfiguredInput(r, 512),
+			newConfiguredInput(r, 512),
+		},
+	}
 	if existing != nil {
 		if existing.HoldMs != 0 {
 			m.hold = existing.HoldMs
@@ -74,6 +83,7 @@ func NewModel(existing *config.Config, edit bool) *Model {
 		m.openForm(false)
 	} else {
 		m.screens = []int{scrHome}
+		m.syncFocus()
 	}
 	return m
 }
@@ -85,82 +95,34 @@ func Run(existing *config.Config, edit bool, in io.Reader, out io.Writer) (*setu
 	if !ok || !term.IsTerminal(int(file.Fd())) {
 		return nil, fmt.Errorf("setup UI needs a terminal")
 	}
+
 	sizeFD := int(file.Fd())
 	if outFile, ok := out.(*os.File); ok && term.IsTerminal(int(outFile.Fd())) {
 		sizeFD = int(outFile.Fd())
 	}
-	state, err := term.MakeRaw(int(file.Fd()))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = term.Restore(int(file.Fd()), state) }()
-	_, _ = io.WriteString(out, "\033[?1049h\033[?25l\033[2J\033[H")
-	defer func() { _, _ = io.WriteString(out, "\033[0m\033[?25h\033[?1049l") }()
 
 	m := NewModel(existing, edit)
+	m.renderer = lipgloss.NewRenderer(out)
+	for i := range m.inputs {
+		m.inputs[i].PlaceholderStyle = m.renderer.NewStyle().Foreground(colorMuted)
+		m.inputs[i].TextStyle = m.renderer.NewStyle()
+	}
 	w, h := readTermSize(sizeFD)
 	m.SetSize(w, h)
 
-	resizeCh, stopResize := watchResize(sizeFD)
-	defer stopResize()
-
-	reqRead := make(chan struct{}, 1)
-	keyCh := make(chan string, 1)
-	errCh := make(chan error, 1)
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-
-	go func() {
-		for {
-			select {
-			case <-doneCh:
-				return
-			case <-reqRead:
-			}
-			key, err := readKey(file)
-			if err != nil {
-				select {
-				case errCh <- err:
-				case <-doneCh:
-				}
-				return
-			}
-			select {
-			case keyCh <- key:
-			case <-doneCh:
-				return
-			}
-		}
-	}()
-
-	reqRead <- struct{}{}
-	dirty := true
-	for !m.Done() {
-		if dirty {
-			_, _ = io.WriteString(out, formatRawFrame(m.View()))
-			dirty = false
-		}
-		select {
-		case <-resizeCh:
-			nw, nh := readTermSize(sizeFD)
-			if nw != m.width || nh != m.height {
-				m.SetSize(nw, nh)
-				dirty = true
-			}
-		case err := <-errCh:
-			return nil, err
-		case key := <-keyCh:
-			if key != "" {
-				m.Key(key)
-				dirty = true
-			}
-			if !m.Done() {
-				select {
-				case reqRead <- struct{}{}:
-				default:
-				}
-			}
-		}
+	p := tea.NewProgram(
+		m,
+		tea.WithInput(file),
+		tea.WithOutput(out),
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
+	finalModel, err := p.Run()
+	if err != nil {
+		return nil, err
+	}
+	if finished, ok := finalModel.(*Model); ok {
+		return finished.Result(), nil
 	}
 	return m.Result(), nil
 }
@@ -171,6 +133,110 @@ func readTermSize(fd int) (int, int) {
 		return w, h
 	}
 	return 80, 24
+}
+
+// Init implements tea.Model.
+func (m *Model) Init() tea.Cmd {
+	return nil
+}
+
+// Update implements tea.Model.
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.done {
+		return m, tea.Quit
+	}
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.SetSize(msg.Width, msg.Height)
+		return m, nil
+	case tea.MouseMsg:
+		return m.updateMouse(msg)
+	case tea.KeyMsg:
+		return m.updateKey(msg)
+	default:
+		return m, nil
+	}
+}
+
+func (m *Model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.Type == tea.KeyCtrlC {
+		m.done = true
+		m.result = nil
+		return m, tea.Quit
+	}
+	switch m.top() {
+	case scrHome:
+		m.keyHome(msg)
+	case scrDone:
+		m.keyDone(msg)
+	default:
+		m.keyForm(msg)
+	}
+	if m.done {
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+func (m *Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Button == tea.MouseButtonWheelUp {
+		m.scrollPage(-3)
+		return m, nil
+	}
+	if msg.Button == tea.MouseButtonWheelDown {
+		m.scrollPage(3)
+		return m, nil
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	if len(m.hitBoxes) == 0 {
+		_, m.hitBoxes = m.renderScreen()
+	}
+	for _, box := range m.hitBoxes {
+		if box.contains(msg.X, msg.Y) {
+			return m.activateHit(box)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) activateHit(box hitBox) (tea.Model, tea.Cmd) {
+	m.scrollManual = false
+	switch box.zone {
+	case zoneLang:
+		m.focus = 0
+		m.setLanguageIndex(box.index)
+		m.syncFocus()
+	case zoneMode:
+		m.focus = 1
+		m.setModeIndex(box.index)
+		m.syncFocus()
+	case zoneField:
+		if m.modeName() == "local" && box.index == 2 {
+			return m, nil
+		}
+		m.focus = 2 + box.index
+		m.syncFocus()
+	case zoneButton:
+		switch m.top() {
+		case scrHome:
+			m.button = box.index % 2
+			m.activateHomeButton()
+		case scrDone:
+			m.button = box.index % 2
+			m.finish(m.button == 0)
+		default:
+			m.focus = 5
+			m.button = box.index % 3
+			m.syncFocus()
+			m.activateFormButton()
+		}
+	}
+	if m.done {
+		return m, tea.Quit
+	}
+	return m, nil
 }
 
 // SetSize updates the viewport width and height used by View.
@@ -199,103 +265,145 @@ func (m *Model) Done() bool { return m.done }
 func (m *Model) Result() *setup.Result { return m.result }
 
 // Key applies one key. Named keys are up, down, left, right, tab, shift+tab,
-// enter, backspace, esc, and ctrl+c. Anything else is inserted into the focused field.
+// enter, space, backspace, delete, home, end, pgup, pgdown, esc, and ctrl+c.
+// Anything else is inserted into the focused field.
 func (m *Model) Key(key string) {
 	if m.done || key == "" {
 		return
 	}
-	if key == "ctrl+c" {
+	_, _ = m.Update(keyStringToMsg(key))
+}
+
+func keyStringToMsg(key string) tea.KeyMsg {
+	switch key {
+	case "ctrl+c":
+		return tea.KeyMsg{Type: tea.KeyCtrlC}
+	case "up":
+		return tea.KeyMsg{Type: tea.KeyUp}
+	case "down":
+		return tea.KeyMsg{Type: tea.KeyDown}
+	case "left":
+		return tea.KeyMsg{Type: tea.KeyLeft}
+	case "right":
+		return tea.KeyMsg{Type: tea.KeyRight}
+	case "tab":
+		return tea.KeyMsg{Type: tea.KeyTab}
+	case "shift+tab":
+		return tea.KeyMsg{Type: tea.KeyShiftTab}
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "backspace":
+		return tea.KeyMsg{Type: tea.KeyBackspace}
+	case "delete":
+		return tea.KeyMsg{Type: tea.KeyDelete}
+	case "home":
+		return tea.KeyMsg{Type: tea.KeyHome}
+	case "end":
+		return tea.KeyMsg{Type: tea.KeyEnd}
+	case "pgup":
+		return tea.KeyMsg{Type: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyMsg{Type: tea.KeyPgDown}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "space", " ":
+		return tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+	default:
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
+	}
+}
+
+// View implements tea.Model and renders the current screen with the Python strings and widget order.
+func (m *Model) View() string {
+	view, boxes := m.renderScreen()
+	m.hitBoxes = boxes
+	return view
+}
+
+func (m *Model) renderScreen() (string, []hitBox) {
+	switch m.top() {
+	case scrHome:
+		return m.renderHome()
+	case scrDone:
+		return m.renderDone()
+	default:
+		return m.renderForm()
+	}
+}
+
+func (m *Model) keyHome(msg tea.KeyMsg) {
+	switch msg.Type {
+	case tea.KeyTab, tea.KeyRight, tea.KeyDown, tea.KeyShiftTab, tea.KeyLeft, tea.KeyUp:
+		m.button = (m.button + 1) % 2
+		m.scrollManual = false
+	case tea.KeyPgUp:
+		m.scrollPage(-5)
+	case tea.KeyPgDown:
+		m.scrollPage(5)
+	case tea.KeyEnter, tea.KeySpace:
+		m.activateHomeButton()
+	case tea.KeyEsc:
 		m.done = true
 		m.result = nil
+	}
+}
+
+func (m *Model) activateHomeButton() {
+	if m.button == 0 {
+		m.finishExisting(true)
 		return
 	}
-	switch m.top() {
-	case scrHome:
-		m.keyHome(key)
-	case scrForm:
-		m.keyForm(key)
-	case scrDone:
-		m.keyDone(key)
-	}
+	m.openForm(true)
 }
 
-// View renders the current screen with the Python strings and widget order.
-func (m *Model) View() string {
-	switch m.top() {
-	case scrHome:
-		return m.viewHome()
-	case scrDone:
-		return m.viewDone()
-	default:
-		return m.viewForm()
-	}
-}
-
-func (m *Model) keyHome(key string) {
-	switch key {
-	case "tab", "right", "down":
+func (m *Model) keyDone(msg tea.KeyMsg) {
+	switch msg.Type {
+	case tea.KeyTab, tea.KeyRight, tea.KeyDown, tea.KeyShiftTab, tea.KeyLeft, tea.KeyUp:
 		m.button = (m.button + 1) % 2
 		m.scrollManual = false
-	case "shift+tab", "left", "up":
-		m.button = (m.button + 1) % 2
-		m.scrollManual = false
-	case "pgup":
+	case tea.KeyPgUp:
 		m.scrollPage(-5)
-	case "pgdown":
+	case tea.KeyPgDown:
 		m.scrollPage(5)
-	case "enter":
-		if m.button == 0 {
-			m.finishExisting(true)
-			return
-		}
-		m.openForm(true)
-	case "esc":
-		m.done = true
-		m.result = nil
-	}
-}
-
-func (m *Model) keyDone(key string) {
-	switch key {
-	case "tab", "right", "down", "shift+tab", "left", "up":
-		m.button = (m.button + 1) % 2
-		m.scrollManual = false
-	case "pgup":
-		m.scrollPage(-5)
-	case "pgdown":
-		m.scrollPage(5)
-	case "enter":
+	case tea.KeyEnter, tea.KeySpace:
 		m.finish(m.button == 0)
-	case "esc":
+	case tea.KeyEsc:
 		m.finish(false)
 	}
 }
 
-func (m *Model) keyForm(key string) {
-	switch key {
-	case "tab":
+func (m *Model) keyForm(msg tea.KeyMsg) {
+	switch msg.Type {
+	case tea.KeyTab:
 		m.move(1)
-	case "shift+tab":
+		return
+	case tea.KeyShiftTab:
 		m.move(-1)
-	case "esc":
+		return
+	case tea.KeyEsc:
 		m.goBack()
-	case "pgup":
+		return
+	case tea.KeyPgUp:
 		m.scrollPage(-5)
-	case "pgdown":
+		return
+	case tea.KeyPgDown:
 		m.scrollPage(5)
-	case "up":
+		return
+	case tea.KeyUp:
 		if m.focus <= 1 {
 			m.nudge(-1)
 			return
 		}
 		m.move(-1)
-	case "down":
+		return
+	case tea.KeyDown:
 		if m.focus <= 1 {
 			m.nudge(1)
 			return
 		}
 		m.move(1)
-	case "left":
+		return
+	case tea.KeyLeft:
 		if m.focus <= 1 {
 			m.nudge(-1)
 			return
@@ -305,8 +413,7 @@ func (m *Model) keyForm(key string) {
 			m.scrollManual = false
 			return
 		}
-		m.moveCursor(-1)
-	case "right":
+	case tea.KeyRight:
 		if m.focus <= 1 {
 			m.nudge(1)
 			return
@@ -316,28 +423,47 @@ func (m *Model) keyForm(key string) {
 			m.scrollManual = false
 			return
 		}
-		m.moveCursor(1)
-	case "home":
-		m.setCursorEdge(true)
-	case "end":
-		m.setCursorEdge(false)
-	case "enter":
+	case tea.KeySpace:
+		if m.focus <= 1 {
+			m.nudge(1)
+			return
+		}
 		if m.focus == 5 {
-			switch m.button {
-			case 0:
-				m.save(true)
-			case 1:
-				m.save(false)
-			default:
-				m.goBack()
-			}
+			m.activateFormButton()
+			return
 		}
-	case "backspace", "delete":
-		m.editField(key)
+		if len(msg.Runes) == 0 {
+			msg = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+		}
+	case tea.KeyEnter:
+		if m.focus == 5 {
+			m.activateFormButton()
+		}
+		return
+	}
+
+	if slot := m.fieldIndex(); slot >= 0 {
+		before := m.inputs[slot].Value()
+		posBefore := m.inputs[slot].Position()
+		updated, _ := m.inputs[slot].Update(msg)
+		m.inputs[slot] = updated
+		if updated.Value() != before {
+			m.errText = ""
+			m.scrollManual = false
+		} else if updated.Position() != posBefore {
+			m.scrollManual = false
+		}
+	}
+}
+
+func (m *Model) activateFormButton() {
+	switch m.button {
+	case 0:
+		m.save(true)
+	case 1:
+		m.save(false)
 	default:
-		if m.focus >= 2 && m.focus <= 4 && utf8.RuneCountInString(key) == 1 {
-			m.editField(key)
-		}
+		m.goBack()
 	}
 }
 
@@ -357,9 +483,9 @@ func (m *Model) openForm(back bool) {
 	m.language = "en"
 	m.langIndex = 1
 	m.mode = 0
-	m.port = setup.DefaultPortText(m.existing)
-	m.workspace = setup.DefaultWorkspaceText(m.existing)
-	m.url = ""
+	portVal := setup.DefaultPortText(m.existing)
+	wsVal := setup.DefaultWorkspaceText(m.existing)
+	urlVal := ""
 	if m.existing != nil {
 		if m.existing.Language == "zh" {
 			m.language = "zh"
@@ -370,12 +496,20 @@ func (m *Model) openForm(back bool) {
 				m.mode = i
 			}
 		}
-		m.url = m.existing.PublicBaseURL
+		urlVal = m.existing.PublicBaseURL
 	}
-	m.cursors = [3]int{len([]rune(m.port)), len([]rune(m.workspace)), len([]rune(m.url))}
+	m.inputs[0].SetValue(portVal)
+	m.inputs[0].CursorEnd()
+	m.inputs[1].SetValue(wsVal)
+	m.inputs[1].CursorEnd()
+	m.inputs[2].SetValue(urlVal)
+	m.inputs[2].CursorEnd()
+
 	m.scrollTop = 0
 	m.scrollManual = false
 	i18n.Set(m.language)
+	m.syncPlaceholders()
+	m.syncFocus()
 	m.screens = append(m.screens, scrForm)
 }
 
@@ -386,6 +520,7 @@ func (m *Model) goBack() {
 		m.screens = m.screens[:len(m.screens)-1]
 		m.button = 1
 		m.errText = ""
+		m.syncFocus()
 		return
 	}
 	m.done = true
@@ -393,7 +528,14 @@ func (m *Model) goBack() {
 }
 
 func (m *Model) save(start bool) {
-	cfg, err := setup.FromForm(m.modeName(), m.port, m.url, m.workspace, m.language, m.hold)
+	cfg, err := setup.FromForm(
+		m.modeName(),
+		m.inputs[0].Value(),
+		m.inputs[2].Value(),
+		m.inputs[1].Value(),
+		m.language,
+		m.hold,
+	)
 	if err != nil {
 		m.errText = err.Error()
 		m.scrollManual = false
@@ -421,6 +563,7 @@ func (m *Model) save(start bool) {
 	m.scrollTop = 0
 	m.scrollManual = false
 	m.screens = append(m.screens, scrDone)
+	m.syncFocus()
 }
 
 func (m *Model) finish(start bool) {
@@ -442,30 +585,68 @@ func (m *Model) finishExisting(start bool) {
 	m.done = true
 }
 
-func (m *Model) viewHome() string {
-	lang := m.existing.Language
-	_, contentWidth := layoutMetrics(m.width)
-
-	header := styleLines(wrapPlain("Gemini Hands", contentWidth), "\033[1m", "\033[0m")
-
-	var body []string
-	body = append(body, wrapPlain(strings.Join(setup.ClientLines(*m.existing), "\n"), contentWidth)...)
-	body = append(body, "")
-	body = append(body, wrapPlain(i18n.TLang(lang, "cli.password_label", map[string]any{"token": readOwnerToken()}), contentWidth)...)
-	body = append(body, "")
-	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "home.hint", nil), contentWidth), "\033[2m", "\033[0m")...)
-
-	footer := buttonLines([]string{
-		i18n.TLang(lang, "home.start", nil),
-		i18n.TLang(lang, "home.edit", nil),
-	}, m.button, 0, contentWidth)
-
-	return composeScreen(m.width, m.height, header, body, footer, &m.scrollTop, 0, len(body), m.scrollManual)
+func (m *Model) syncFocus() {
+	activeSlot := m.fieldIndex()
+	if m.top() != scrForm {
+		activeSlot = -1
+	}
+	for i := range m.inputs {
+		if i == activeSlot {
+			_ = m.inputs[i].Focus()
+		} else {
+			m.inputs[i].Blur()
+		}
+	}
 }
 
-func (m *Model) viewDone() string {
-	lang := m.saved.Config.Language
+func (m *Model) syncPlaceholders() {
+	m.inputs[1].Placeholder = i18n.TLang(m.language, "form.workspace_placeholder", nil)
+	m.inputs[2].Placeholder = setup.URLPlaceholder(m.modeName(), m.language)
+}
+
+func (m *Model) headerLines(title string, contentWidth int) []string {
+	r := ensureRenderer(m.renderer)
+	titleStyle := r.NewStyle().Bold(true).Foreground(colorAccent)
+	header := styleLines(wrapPlain(title, contentWidth), titleStyle)
+	if m.height == 0 || m.height >= 20 {
+		hintText := "Tab/↑↓ move · ←→/Space select · Enter confirm · Esc quit · Mouse"
+		if m.language == "zh" {
+			hintText = "Tab/↑↓ 移动 · ←→/空格 选择 · Enter 确认 · Esc 退出 · 支持鼠标"
+		}
+		header = append(header, styleLines(wrapPlain(hintText, contentWidth), r.NewStyle().Foreground(colorMuted))...)
+	}
+	return header
+}
+
+func (m *Model) renderHome() (string, []hitBox) {
+	lang := m.existing.Language
+	r := ensureRenderer(m.renderer)
 	_, contentWidth := layoutMetrics(m.width)
+
+	header := m.headerLines("Gemini Hands", contentWidth)
+
+	summaryText := strings.Join(setup.ClientLines(*m.existing), "\n")
+	var body []string
+	body = append(body, strings.Split(renderCard(r, summaryText, contentWidth, colorAccent, m.height == 0 || m.height >= 26), "\n")...)
+	body = append(body, "")
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "cli.password_label", map[string]any{"token": readOwnerToken()}), contentWidth), r.NewStyle().Bold(true))...)
+	body = append(body, "")
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "home.hint", nil), contentWidth), r.NewStyle().Foreground(colorMuted))...)
+
+	footer, footerHits := renderButtons(r, []buttonSpec{
+		{label: i18n.TLang(lang, "home.start", nil), focused: m.button == 0, primary: true},
+		{label: i18n.TLang(lang, "home.edit", nil), focused: m.button == 1, primary: false},
+	}, contentWidth)
+
+	return composeScreenWithHits(r, m.width, m.height, header, body, footer, &m.scrollTop, 0, len(body), m.scrollManual, nil, footerHits)
+}
+
+func (m *Model) renderDone() (string, []hitBox) {
+	lang := m.saved.Config.Language
+	r := ensureRenderer(m.renderer)
+	_, contentWidth := layoutMetrics(m.width)
+
+	header := styleLines(wrapPlain("Gemini Hands", contentWidth), r.NewStyle().Bold(true).Foreground(colorSelected))
 
 	lines := []string{
 		i18n.TLang(lang, "cli.written", map[string]any{"path": m.saved.Path}),
@@ -476,67 +657,94 @@ func (m *Model) viewDone() string {
 		i18n.TLang(lang, "cli.password_hint", nil),
 	)
 
-	body := wrapPlain(strings.Join(lines, "\n"), contentWidth)
-	footer := buttonLines([]string{
-		i18n.TLang(lang, "done.start", nil),
-		i18n.TLang(lang, "done.done", nil),
-	}, m.button, 0, contentWidth)
+	body := strings.Split(renderCard(r, strings.Join(lines, "\n"), contentWidth, colorSelected, m.height == 0 || m.height >= 26), "\n")
+	footer, footerHits := renderButtons(r, []buttonSpec{
+		{label: i18n.TLang(lang, "done.start", nil), focused: m.button == 0, primary: true},
+		{label: i18n.TLang(lang, "done.done", nil), focused: m.button == 1, primary: false},
+	}, contentWidth)
 
-	return composeScreen(m.width, m.height, nil, body, footer, &m.scrollTop, 0, len(body), m.scrollManual)
+	return composeScreenWithHits(r, m.width, m.height, header, body, footer, &m.scrollTop, 0, len(body), m.scrollManual, nil, footerHits)
 }
 
-func (m *Model) viewForm() string {
+func (m *Model) renderForm() (string, []hitBox) {
 	lang := m.language
+	r := ensureRenderer(m.renderer)
 	remote := m.modeName() != "local"
 	_, contentWidth := layoutMetrics(m.width)
 
-	header := styleLines(wrapPlain(i18n.TLang(lang, "form.title", nil), contentWidth), "\033[1m", "\033[0m")
+	header := m.headerLines(i18n.TLang(lang, "form.title", nil), contentWidth)
+	labelStyle := r.NewStyle().Bold(true)
+	mutedStyle := r.NewStyle().Foreground(colorMuted)
+	errStyle := r.NewStyle().Bold(true).Foreground(colorError)
 
 	var body []string
 	var secStart [6]int
 	var secEnd [6]int
+	var bodyHits []bodyHit
+
+	appendHits := func(offset int, hits []bodyHit) {
+		for _, h := range hits {
+			h.y0 += offset
+			h.y1 += offset
+			bodyHits = append(bodyHits, h)
+		}
+	}
 
 	secStart[0] = len(body)
-	body = append(body, wrapPlain("语言 / Language", contentWidth)...)
-	body = append(body, radioLines("中文", m.langIndex == 0, m.focus == 0 && m.langIndex == 0, contentWidth)...)
-	body = append(body, radioLines("English", m.langIndex == 1, m.focus == 0 && m.langIndex == 1, contentWidth)...)
+	body = append(body, styleLines(wrapPlain("语言 / Language", contentWidth), labelStyle)...)
+	langOffset := len(body)
+	langRows, langHits := renderRadioGroup(r, []string{"中文", "English"}, m.langIndex, m.focus == 0, contentWidth, zoneLang)
+	body = append(body, langRows...)
+	appendHits(langOffset, langHits)
 	secEnd[0] = len(body)
 	body = append(body, "")
 
 	secStart[1] = len(body)
-	body = append(body, wrapPlain(i18n.TLang(lang, "form.connect", nil), contentWidth)...)
-	for i, item := range setup.ModeLabels(lang) {
-		body = append(body, radioLines(item[1], m.mode == i, m.focus == 1 && m.mode == i, contentWidth)...)
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.connect", nil), contentWidth), labelStyle)...)
+	modeLabels := make([]string, 0, len(setup.Modes))
+	for _, item := range setup.ModeLabels(lang) {
+		modeLabels = append(modeLabels, item[1])
 	}
+	modeOffset := len(body)
+	modeRows, modeHits := renderRadioGroup(r, modeLabels, m.mode, m.focus == 1, contentWidth, zoneMode)
+	body = append(body, modeRows...)
+	appendHits(modeOffset, modeHits)
 	secEnd[1] = len(body)
 	body = append(body, "")
 
 	secStart[2] = len(body)
-	body = append(body, wrapPlain(i18n.TLang(lang, "form.port", nil), contentWidth)...)
-	body = append(body, strings.Split(field(m.port, "", m.cursors[0], m.focus == 2, contentWidth), "\n")...)
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.port", nil), contentWidth), labelStyle)...)
+	portStart := len(body)
+	body = append(body, strings.Split(renderInputBox(r, m.inputs[0], m.focus == 2, contentWidth), "\n")...)
+	bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 0, y0: portStart, y1: len(body)})
 	secEnd[2] = len(body)
 
 	secStart[3] = len(body)
-	body = append(body, wrapPlain(i18n.TLang(lang, "form.workspace", nil), contentWidth)...)
-	body = append(body, strings.Split(field(m.workspace, i18n.TLang(lang, "form.workspace_placeholder", nil), m.cursors[1], m.focus == 3, contentWidth), "\n")...)
+	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.workspace", nil), contentWidth), labelStyle)...)
+	wsStart := len(body)
+	body = append(body, strings.Split(renderInputBox(r, m.inputs[1], m.focus == 3, contentWidth), "\n")...)
+	bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 1, y0: wsStart, y1: len(body)})
 	secEnd[3] = len(body)
 	body = append(body, "")
-	body = append(body, styleLines(wrapPlain(m.guide(), contentWidth), "\033[2m", "\033[0m")...)
+	body = append(body, styleLines(wrapPlain(m.guide(), contentWidth), mutedStyle)...)
 
 	if remote {
 		body = append(body, "")
 		secStart[4] = len(body)
-		body = append(body, wrapPlain(setup.URLLabel(m.modeName(), lang), contentWidth)...)
-		body = append(body, strings.Split(field(m.url, setup.URLPlaceholder(m.modeName(), lang), m.cursors[2], m.focus == 4, contentWidth), "\n")...)
+		body = append(body, styleLines(wrapPlain(setup.URLLabel(m.modeName(), lang), contentWidth), labelStyle)...)
+		urlStart := len(body)
+		body = append(body, strings.Split(renderInputBox(r, m.inputs[2], m.focus == 4, contentWidth), "\n")...)
+		bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 2, y0: urlStart, y1: len(body)})
 		secEnd[4] = len(body)
 	}
 
 	body = append(body, "")
 	previewStart := len(body)
-	body = append(body, strings.Split(box(setup.Preview(m.modeName(), m.port, m.url, m.workspace, lang), contentWidth), "\n")...)
+	previewText := setup.Preview(m.modeName(), m.inputs[0].Value(), m.inputs[2].Value(), m.inputs[1].Value(), lang)
+	body = append(body, strings.Split(renderCard(r, previewText, contentWidth, colorAccent, m.height == 0 || m.height >= 28), "\n")...)
 	if m.errText != "" {
 		errStart := len(body)
-		body = append(body, styleLines(wrapPlain(m.errText, contentWidth), "\033[31m", "\033[0m")...)
+		body = append(body, styleLines(wrapPlain(m.errText, contentWidth), errStyle)...)
 		secStart[5] = errStart
 		secEnd[5] = len(body)
 	} else {
@@ -548,27 +756,22 @@ func (m *Model) viewForm() string {
 	if m.back {
 		backLabel = i18n.TLang(lang, "form.back", nil)
 	}
-	labels := []string{
-		i18n.TLang(lang, "form.save_start", nil),
-		i18n.TLang(lang, "form.save", nil),
-		backLabel,
-	}
-	focusedBtn := -1
-	if m.focus == 5 {
-		focusedBtn = m.button
-	}
-	footer := buttonLines(labels, focusedBtn, 0, contentWidth)
+	footer, footerHits := renderButtons(r, []buttonSpec{
+		{label: i18n.TLang(lang, "form.save_start", nil), focused: m.focus == 5 && m.button == 0, primary: true},
+		{label: i18n.TLang(lang, "form.save", nil), focused: m.focus == 5 && m.button == 1, primary: false},
+		{label: backLabel, focused: m.focus == 5 && m.button == 2, primary: false},
+	}, contentWidth)
 
 	focusIdx := m.focus
 	if focusIdx < 0 || focusIdx >= len(secStart) {
 		focusIdx = 0
 	}
-	return composeScreen(m.width, m.height, header, body, footer, &m.scrollTop, secStart[focusIdx], secEnd[focusIdx], m.scrollManual)
+	return composeScreenWithHits(r, m.width, m.height, header, body, footer, &m.scrollTop, secStart[focusIdx], secEnd[focusIdx], m.scrollManual, bodyHits, footerHits)
 }
 
 func (m *Model) guide() string {
 	port := config.DefaultPort
-	if n, err := strconv.Atoi(strings.TrimSpace(m.port)); err == nil {
+	if n, err := strconv.Atoi(strings.TrimSpace(m.inputs[0].Value())); err == nil {
 		port = n
 	}
 	return setup.ModeGuide(m.modeName(), port, m.language)
@@ -606,36 +809,48 @@ func (m *Model) move(delta int) {
 	}
 	m.focus = items[at]
 	m.scrollManual = false
+	m.syncFocus()
 }
 
 func (m *Model) nudge(delta int) {
 	m.scrollManual = false
 	if m.focus == 0 {
-		m.langIndex += delta
-		if m.langIndex < 0 {
-			m.langIndex = 1
-		}
-		if m.langIndex > 1 {
-			m.langIndex = 0
-		}
-		if m.langIndex == 0 {
-			m.language = "zh"
-		} else {
-			m.language = "en"
-		}
-		i18n.Set(m.language)
+		m.setLanguageIndex(m.langIndex + delta)
 		return
 	}
-	m.mode += delta
-	if m.mode < 0 {
-		m.mode = len(setup.Modes) - 1
+	m.setModeIndex(m.mode + delta)
+}
+
+func (m *Model) setLanguageIndex(idx int) {
+	if idx < 0 {
+		idx = 1
 	}
-	if m.mode >= len(setup.Modes) {
-		m.mode = 0
+	if idx > 1 {
+		idx = 0
 	}
+	m.langIndex = idx
+	if m.langIndex == 0 {
+		m.language = "zh"
+	} else {
+		m.language = "en"
+	}
+	i18n.Set(m.language)
+	m.syncPlaceholders()
+}
+
+func (m *Model) setModeIndex(idx int) {
+	if idx < 0 {
+		idx = len(setup.Modes) - 1
+	}
+	if idx >= len(setup.Modes) {
+		idx = 0
+	}
+	m.mode = idx
 	if m.modeName() == "local" && m.focus == 4 {
 		m.focus = 3
 	}
+	m.syncPlaceholders()
+	m.syncFocus()
 }
 
 func (m *Model) fieldIndex() int {
@@ -651,115 +866,11 @@ func (m *Model) fieldIndex() int {
 	}
 }
 
-func (m *Model) fieldText() (string, int) {
-	switch m.fieldIndex() {
-	case 0:
-		return m.port, 0
-	case 1:
-		return m.workspace, 1
-	case 2:
-		return m.url, 2
-	default:
-		return "", -1
-	}
-}
-
-func (m *Model) setField(text string, slot int) {
-	switch slot {
-	case 0:
-		m.port = text
-	case 1:
-		m.workspace = text
-	case 2:
-		m.url = text
-	}
-}
-
-func (m *Model) moveCursor(delta int) {
-	slot := m.fieldIndex()
-	if slot < 0 {
-		return
-	}
-	text, _ := m.fieldText()
-	n := len([]rune(text))
-	m.cursors[slot] += delta
-	if m.cursors[slot] < 0 {
-		m.cursors[slot] = 0
-	}
-	if m.cursors[slot] > n {
-		m.cursors[slot] = n
-	}
-	m.scrollManual = false
-}
-
-func (m *Model) setCursorEdge(toStart bool) {
-	slot := m.fieldIndex()
-	if slot < 0 {
-		return
-	}
-	if toStart {
-		m.cursors[slot] = 0
-	} else {
-		text, _ := m.fieldText()
-		m.cursors[slot] = len([]rune(text))
-	}
-	m.scrollManual = false
-}
-
-func (m *Model) editField(key string) {
-	slot := m.fieldIndex()
-	if slot < 0 {
-		return
-	}
-	text, _ := m.fieldText()
-	rs := []rune(text)
-	cur := m.cursors[slot]
-	if cur < 0 {
-		cur = 0
-	}
-	if cur > len(rs) {
-		cur = len(rs)
-	}
-	switch key {
-	case "backspace":
-		if cur == 0 {
-			return
-		}
-		rs = append(rs[:cur-1], rs[cur:]...)
-		cur--
-	case "delete":
-		if cur >= len(rs) {
-			return
-		}
-		rs = append(rs[:cur], rs[cur+1:]...)
-	default:
-		rs = append(rs[:cur], append([]rune(key), rs[cur:]...)...)
-		cur += utf8.RuneCountInString(key)
-	}
-	m.setField(string(rs), slot)
-	m.cursors[slot] = cur
-	m.errText = ""
-	m.scrollManual = false
-}
-
 func (m *Model) top() int {
 	if len(m.screens) == 0 {
 		return scrForm
 	}
 	return m.screens[len(m.screens)-1]
-}
-
-func dim(text string) string { return "\033[2m" + text + "\033[0m" }
-
-func button(label string, focused, primary bool) string {
-	text := " " + label + " "
-	if focused {
-		return "\033[7m" + text + "\033[0m"
-	}
-	if primary {
-		return "\033[1m" + text + "\033[0m"
-	}
-	return text
 }
 
 func readOwnerToken() string {
@@ -773,118 +884,4 @@ func readOwnerToken() string {
 	}
 	token, _ := raw["ownerToken"].(string)
 	return strings.TrimSpace(token)
-}
-
-func readOneByte(file *os.File) (byte, error) {
-	var one [1]byte
-	for {
-		n, err := file.Read(one[:])
-		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			return 0, err
-		}
-		if n == 1 {
-			return one[0], nil
-		}
-	}
-}
-
-func readKey(file *os.File) (string, error) {
-	b, err := readOneByte(file)
-	if err != nil {
-		return "", err
-	}
-	switch b {
-	case 3, 4:
-		return "ctrl+c", nil
-	case 9:
-		return "tab", nil
-	case 13, 10:
-		return "enter", nil
-	case 127, 8:
-		return "backspace", nil
-	case 27:
-		_ = file.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
-		var first [1]byte
-		n, _ := io.ReadFull(file, first[:1])
-		seq := make([]byte, 0, 16)
-		if n == 1 {
-			seq = append(seq, first[0])
-			switch first[0] {
-			case '[':
-				for len(seq) < 16 {
-					var nxt [1]byte
-					if _, rErr := file.Read(nxt[:]); rErr != nil {
-						break
-					}
-					seq = append(seq, nxt[0])
-					if nxt[0] >= 0x40 && nxt[0] <= 0x7E {
-						break
-					}
-				}
-			case 'O':
-				var nxt [1]byte
-				if _, rErr := file.Read(nxt[:]); rErr == nil {
-					seq = append(seq, nxt[0])
-				}
-			}
-		}
-		_ = file.SetReadDeadline(time.Time{})
-		if n == 0 {
-			return "esc", nil
-		}
-		s := string(seq)
-		switch s {
-		case "[3~":
-			return "delete", nil
-		case "[5~":
-			return "pgup", nil
-		case "[6~":
-			return "pgdown", nil
-		case "[1~", "[7~", "[H", "OH":
-			return "home", nil
-		case "[4~", "[8~", "[F", "OF":
-			return "end", nil
-		}
-		switch {
-		case strings.HasSuffix(s, "A"):
-			return "up", nil
-		case strings.HasSuffix(s, "B"):
-			return "down", nil
-		case strings.HasSuffix(s, "C"):
-			return "right", nil
-		case strings.HasSuffix(s, "D"):
-			return "left", nil
-		case strings.HasSuffix(s, "Z"):
-			return "shift+tab", nil
-		default:
-			// Focus, mouse, and other CSI sequences are not cancel.
-			return "", nil
-		}
-	default:
-		if b < 32 {
-			return "", nil
-		}
-		if b < 128 {
-			return string(b), nil
-		}
-		size := 2
-		switch {
-		case b&0xF0 == 0xE0:
-			size = 3
-		case b&0xF8 == 0xF0:
-			size = 4
-		}
-		buf := []byte{b}
-		for len(buf) < size {
-			next, rErr := readOneByte(file)
-			if rErr != nil {
-				return "", rErr
-			}
-			buf = append(buf, next)
-		}
-		return string(buf), nil
-	}
 }

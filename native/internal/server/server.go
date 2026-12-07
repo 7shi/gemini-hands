@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/luckfu/gemini-hands/native/internal/auth"
 	"github.com/luckfu/gemini-hands/native/internal/codemode"
 	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/jsontext"
@@ -23,10 +24,14 @@ import (
 
 // New builds an MCP server for this runtime. stdioInfo selects the stdio server_info shape.
 func New(rt *runtime.Runtime, stdio bool, listenHost string, listenPort int) *mcp.Server {
-	info := func() string { return httpInfo(rt, listenHost, listenPort) }
+	info := func() string { return httpInfo(rt, "local", "", listenHost, listenPort) }
 	if stdio {
 		info = func() string { return stdioInfo(rt) }
 	}
+	return newWithInfo(rt, info)
+}
+
+func newWithInfo(rt *runtime.Runtime, info func() string) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:        "gemini-hands",
 		Title:       "Gemini Hands",
@@ -54,12 +59,19 @@ func stdioInfo(rt *runtime.Runtime) string {
 	return fmt.Sprintf(`{"transport":"stdio","local":true,"sandbox":%s}`, jsontext.Quote(rt.SandboxMode()))
 }
 
-func httpInfo(rt *runtime.Runtime, host string, port int) string {
+func httpInfo(rt *runtime.Runtime, connect, publicBase, host string, port int) string {
+	if connect == "" {
+		connect = "local"
+	}
 	local := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
+	publicMcp := "null"
+	if strings.TrimSpace(publicBase) != "" {
+		publicMcp = jsontext.Quote(strings.TrimRight(publicBase, "/") + "/mcp")
+	}
 	return "{" +
-		`"connect":"local",` +
+		`"connect":` + jsontext.Quote(connect) + `,` +
 		`"localMcp":` + jsontext.Quote(local) + `,` +
-		`"publicMcp":null,` +
+		`"publicMcp":` + publicMcp + `,` +
 		`"workspace":` + jsontext.Quote(rt.Workspace) + `,` +
 		`"sandbox":` + jsontext.Quote(rt.SandboxMode()) +
 		"}"
@@ -68,12 +80,13 @@ func httpInfo(rt *runtime.Runtime, host string, port int) string {
 // Handler serves /mcp and /healthz. The MCP handler is local and has no OAuth.
 // Options configures the HTTP server. Connect local skips OAuth.
 type Options struct {
-	Connect    string
-	PublicBase string
-	ListenHost string
-	ListenPort int
-	OwnerToken string
-	Workspace  string
+	Connect     string
+	PublicBase  string
+	ListenHost  string
+	ListenPort  int
+	OwnerToken  string
+	BearerToken string
+	Workspace   string
 }
 
 // Handler serves a local MCP server. Remote features use HandlerWith.
@@ -97,7 +110,9 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	if remote {
 		rt.SetWebApproval(true, base+"/web")
 	}
-	mcpServer := New(rt, false, opt.ListenHost, opt.ListenPort)
+	mcpServer := newWithInfo(rt, func() string {
+		return httpInfo(rt, opt.Connect, opt.PublicBase, opt.ListenHost, opt.ListenPort)
+	})
 	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer
 	}, &mcp.StreamableHTTPOptions{JSONResponse: true})
@@ -114,21 +129,30 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 		provider = oauth.New(opt.OwnerToken, base, filepath.Join(config.Dir(), "oauth.json"), endpoint.MCPURLs)
 		provider.Routes(mux, base+"/mcp")
 	}
+	requireAuth := remote || strings.TrimSpace(opt.BearerToken) != ""
 	web.NewGate(opt.OwnerToken, rt, remote).Routes(mux)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeHealth(w, rt, opt.Connect, opt.ListenHost, opt.ListenPort)
 	})
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		if remote && !bearerOK(r, provider) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
+		if requireAuth && !bearerOK(r, provider, opt.BearerToken) {
+			if remote {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
+			} else {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands"`)
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		serveMCP(stream, opt.PublicBase, w, r)
 	})
 	mux.HandleFunc("/mcp/", func(w http.ResponseWriter, r *http.Request) {
-		if remote && !bearerOK(r, provider) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
+		if requireAuth && !bearerOK(r, provider, opt.BearerToken) {
+			if remote {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands", resource_metadata="`+resourceMeta+`"`)
+			} else {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="gemini-hands"`)
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -137,15 +161,23 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	return mux
 }
 
-func bearerOK(r *http.Request, provider *oauth.Provider) bool {
-	if provider == nil {
+func bearerOK(r *http.Request, provider *oauth.Provider, staticBearer string) bool {
+	staticBearer = strings.TrimSpace(staticBearer)
+	if provider == nil && staticBearer == "" {
 		return true
 	}
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, "Bearer ") {
 		return false
 	}
-	return provider.ValidAccess(strings.TrimPrefix(header, "Bearer "))
+	presented := strings.TrimPrefix(header, "Bearer ")
+	if staticBearer != "" && auth.Match(presented, staticBearer) {
+		return true
+	}
+	if provider != nil {
+		return provider.ValidAccess(presented)
+	}
+	return false
 }
 
 func serveMCP(stream http.Handler, publicBase string, w http.ResponseWriter, r *http.Request) {

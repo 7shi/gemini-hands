@@ -1,7 +1,9 @@
 package doctor
 
 import (
-	"os/exec"
+	stderrors "errors"
+	"fmt"
+	"os"
 	"strings"
 
 	"github.com/luckfu/gemini-hands/native/internal/config"
@@ -58,12 +60,46 @@ func checks(endpoint config.Endpoint) (notes, errors []string) {
 			notes = append(notes, i18n.T("doctor.funnel_none", nil))
 		}
 	case "cloudflare":
-		if endpoint.PublicBaseURL != "" && !strings.Contains(endpoint.PublicBaseURL, "trycloudflare.com") {
-			return []string{i18n.T("doctor.named_host", nil)}, nil
+		settings, cfErr := tunnel.LoadCloudflareSettings()
+		if cfErr != nil && !stderrors.Is(cfErr, tunnel.ErrSettingsNotFound) {
+			return nil, []string{cfErr.Error()}
 		}
-		notes = []string{i18n.T("doctor.trycloudflare", nil)}
-		if _, err := exec.LookPath("cloudflared"); err != nil {
-			errors = []string{i18n.T("doctor.missing_cloudflared", map[string]any{"install": i18n.T("install.cloudflared", nil)})}
+		cf := tunnel.FindCloudflared()
+		if settings.Token != "" {
+			domain := endpoint.PublicBaseURL
+			if domain == "" {
+				domain = "(auto-detect from Cloudflare ingress on start)"
+			}
+			notes = append(notes, fmt.Sprintf("Cloudflare Named Tunnel: %s (%s)", settings.TunnelID, domain))
+		} else if endpoint.PublicBaseURL != "" && !strings.Contains(endpoint.PublicBaseURL, "trycloudflare.com") {
+			notes = append(notes, i18n.T("doctor.named_host", nil))
+		} else {
+			notes = append(notes, i18n.T("doctor.trycloudflare", nil))
+		}
+		proto := settings.Protocol
+		if envProto := strings.TrimSpace(os.Getenv("GEMINI_HANDS_TUNNEL_PROTOCOL")); envProto != "" {
+			proto = envProto + " (from GEMINI_HANDS_TUNNEL_PROTOCOL)"
+		} else if proto == "" {
+			proto = "auto"
+		}
+		notes = append(notes, "Cloudflare protocol: "+proto)
+		if settings.Proxy != "" {
+			notes = append(notes, "Cloudflare proxy: "+tunnel.MaskProxyURL(settings.Proxy))
+		} else if envProxy, envName := tunnel.ResolveEnvProxy(); envProxy != "" {
+			notes = append(notes, fmt.Sprintf("Cloudflare proxy: %s (from %s)", tunnel.MaskProxyURL(envProxy), envName))
+		}
+		if settings.BearerToken != "" {
+			notes = append(notes, "Static Bearer token: "+tunnel.MaskSecret(settings.BearerToken)+" (enabled alongside OAuth)")
+		}
+		if cf.Path != "" {
+			ver := tunnel.CloudflaredVersion(cf.Path)
+			if ver != "" {
+				notes = append(notes, fmt.Sprintf("cloudflared: %s (source=%s, %s)", cf.Path, cf.Source, ver))
+			} else {
+				notes = append(notes, fmt.Sprintf("cloudflared: %s (source=%s)", cf.Path, cf.Source))
+			}
+		} else {
+			notes = append(notes, fmt.Sprintf("cloudflared: auto-downloads to %s on serve", tunnel.ManagedCloudflaredPath()))
 		}
 	case "public":
 		notes = []string{i18n.T("doctor.public", map[string]any{"host": endpoint.ListenHost, "port": endpoint.ListenPort})}

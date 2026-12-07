@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -93,6 +94,7 @@ func runHelp(args []string, out io.Writer) int {
 			fmt.Fprintln(out, "  gemini-hands config show")
 			fmt.Fprintln(out, "  gemini-hands config path")
 			fmt.Fprintln(out, "  gemini-hands config set workspace=~/project language=zh")
+			fmt.Fprintln(out, "  gemini-hands config set cf-token=<CF_TUNNEL_TOKEN> cf-protocol=http2 bearer-token=auto")
 			return 0
 		}
 	}
@@ -132,7 +134,7 @@ func runTUI(edit, startIfSaved bool, auditPath string) int {
 	fmt.Println(strings.Join(setup.ClientLines(result.Config), "\n"))
 	fmt.Println(i18n.T("cli.password_label", map[string]any{"token": result.Token}))
 	if result.Start || startIfSaved {
-		return serveConfig(result.Config, auditPath, false, resolveSandboxRO(nil))
+		return serveConfig(result.Config, auditPath, false, resolveSandboxRO(nil), serveTunnelOpts{})
 	}
 	return 0
 }
@@ -150,6 +152,11 @@ func runInitWithOutput(args []string, out io.Writer) int {
 	host := fs.String("listen-host", "", "HTTP listen address")
 	workspace := fs.String("workspace", "~", "Workspace directory bound to this server")
 	language := fs.String("language", "", "UI/CLI language: en or zh")
+	cfToken := fs.String("cf-token", "", "Cloudflare Named Tunnel token (saved 0600 in cloudflare.json; omit for trycloudflare)")
+	cfTokenStdin := fs.Bool("cf-token-stdin", false, "Read Cloudflare Named Tunnel token from stdin")
+	cfProtocol := fs.String("cf-protocol", "", "Cloudflare transport protocol: auto, http2, or quic")
+	cfProxy := fs.String("cf-proxy", "", "Outbound proxy URL for cloudflared (http/https/socks5)")
+	bearerToken := fs.String("bearer-token", "", "Optional static Bearer token for remote MCP clients (or 'auto')")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -160,6 +167,15 @@ func runInitWithOutput(args []string, out io.Writer) int {
 		fmt.Fprintln(os.Stderr, "init requires --connect")
 		return 2
 	}
+	rawCFToken := strings.TrimSpace(*cfToken)
+	if rawCFToken == "" && *cfTokenStdin {
+		data, readErr := io.ReadAll(os.Stdin)
+		if readErr != nil {
+			fmt.Fprintf(os.Stderr, "failed to read --cf-token-stdin: %v\n", readErr)
+			return 1
+		}
+		rawCFToken = strings.TrimSpace(string(data))
+	}
 	cfg, err := setup.FromForm(*connect, fmt.Sprint(*port), *public, *workspace, *language, config.DefaultHold)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -167,6 +183,45 @@ func runInitWithOutput(args []string, out io.Writer) int {
 	}
 	if *host != "" {
 		cfg.ListenHost = *host
+	}
+	var cfSettings *tunnel.CloudflareSettings
+	var generatedBearer string
+	if rawCFToken != "" || strings.TrimSpace(*cfProtocol) != "" || strings.TrimSpace(*cfProxy) != "" || strings.TrimSpace(*bearerToken) != "" {
+		var existing tunnel.CloudflareSettings
+		if loaded, loadErr := tunnel.LoadCloudflareSettings(); loadErr == nil {
+			existing = loaded
+		}
+		if rawCFToken != "" {
+			existing.Token = rawCFToken
+		}
+		if strings.TrimSpace(*cfProtocol) != "" {
+			existing.Protocol = *cfProtocol
+		}
+		if strings.TrimSpace(*cfProxy) != "" {
+			existing.Proxy = *cfProxy
+		}
+		if bTok := strings.TrimSpace(*bearerToken); bTok != "" {
+			if strings.EqualFold(bTok, "auto") {
+				gen, genErr := tunnel.GenerateBearerToken()
+				if genErr != nil {
+					fmt.Fprintln(os.Stderr, genErr)
+					return 1
+				}
+				existing.BearerToken = gen
+				generatedBearer = gen
+			} else {
+				existing.BearerToken = bTok
+			}
+		}
+		cfSettings = &existing
+	}
+	if cfSettings != nil {
+		if _, err := tunnel.SaveCloudflareSettings(*cfSettings); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		loaded, _ := tunnel.LoadCloudflareSettings()
+		cfSettings = &loaded
 	}
 	path, err := config.Write(cfg)
 	if err != nil {
@@ -181,6 +236,9 @@ func runInitWithOutput(args []string, out io.Writer) int {
 	}
 	fmt.Println(i18n.T("cli.written", map[string]any{"path": path}))
 	fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
+	if cfSettings != nil && !cfSettings.IsEmpty() {
+		printCloudflareSettingsSummary(*cfSettings, generatedBearer)
+	}
 	fmt.Println(i18n.T("cli.password_label", map[string]any{"token": token}))
 	if !created {
 		fmt.Println(i18n.T("cli.password_reused", nil))
@@ -276,6 +334,11 @@ func runConfig(args []string) int {
 		fmt.Println(i18n.T("cli.config_file", map[string]any{"path": config.Path()}))
 		fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
 		fmt.Println(pretty(cfg))
+		if cf, cfErr := tunnel.LoadCloudflareSettings(); cfErr == nil && !cf.IsEmpty() {
+			fmt.Println()
+			fmt.Printf("Cloudflare settings (%s):\n", tunnel.CloudflareSettingsPath())
+			printCloudflareSettingsSummary(cf, "")
+		}
 		if live := instance.Find(&cfg); live != nil {
 			fmt.Println()
 			fmt.Println(instance.Format(*live))
@@ -299,10 +362,28 @@ func runConfigSet(args []string) int {
 	workspace := fs.String("workspace", "", "")
 	hold := fs.Int("hold-ms", 0, "")
 	language := fs.String("language", "", "")
+	cfToken := fs.String("cf-token", "", "")
+	cfProtocol := fs.String("cf-protocol", "", "")
+	cfProxy := fs.String("cf-proxy", "", "")
+	bearerToken := fs.String("bearer-token", "", "")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	updates, err := config.ParseSetPairs(fs.Args())
+	restPairs, cfUpdates := splitCloudflareSetPairs(fs.Args())
+	if flagWasSet(args, "--cf-token") {
+		cfUpdates["cf-token"] = *cfToken
+	}
+	if flagWasSet(args, "--cf-protocol") {
+		cfUpdates["cf-protocol"] = *cfProtocol
+	}
+	if flagWasSet(args, "--cf-proxy") {
+		cfUpdates["cf-proxy"] = *cfProxy
+	}
+	if flagWasSet(args, "--bearer-token") {
+		cfUpdates["bearer-token"] = *bearerToken
+	}
+
+	updates, err := config.ParseSetPairs(restPairs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -336,9 +417,59 @@ func runConfigSet(args []string) int {
 	if *language != "" {
 		updates["language"] = *language
 	}
-	if len(updates) == 0 {
+	if len(updates) == 0 && len(cfUpdates) == 0 {
 		fmt.Fprintln(os.Stderr, i18n.T("cli.no_set_items", nil))
 		return 1
+	}
+
+	if len(cfUpdates) > 0 {
+		var settings tunnel.CloudflareSettings
+		if loaded, loadErr := tunnel.LoadCloudflareSettings(); loadErr == nil {
+			settings = loaded
+		} else if !errors.Is(loadErr, tunnel.ErrSettingsNotFound) {
+			fmt.Fprintln(os.Stderr, loadErr)
+			return 1
+		}
+		var generatedBearer string
+		if val, ok := cfUpdates["cf-token"]; ok {
+			settings.Token = val
+		}
+		if val, ok := cfUpdates["cf-protocol"]; ok {
+			settings.Protocol = val
+		}
+		if val, ok := cfUpdates["cf-proxy"]; ok {
+			settings.Proxy = val
+		}
+		if val, ok := cfUpdates["bearer-token"]; ok {
+			trimmed := strings.TrimSpace(val)
+			if strings.EqualFold(trimmed, "auto") {
+				gen, genErr := tunnel.GenerateBearerToken()
+				if genErr != nil {
+					fmt.Fprintln(os.Stderr, genErr)
+					return 1
+				}
+				settings.BearerToken = gen
+				generatedBearer = gen
+			} else {
+				settings.BearerToken = trimmed
+			}
+		}
+		cfPath, saveErr := tunnel.SaveCloudflareSettings(settings)
+		if saveErr != nil {
+			fmt.Fprintln(os.Stderr, saveErr)
+			return 1
+		}
+		if settings.IsEmpty() {
+			fmt.Printf("Cleared Cloudflare settings (%s)\n", cfPath)
+		} else {
+			loaded, _ := tunnel.LoadCloudflareSettings()
+			fmt.Printf("Wrote %s (mode 0600)\n", cfPath)
+			printCloudflareSettingsSummary(loaded, generatedBearer)
+		}
+	}
+
+	if len(updates) == 0 {
+		return 0
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -359,6 +490,63 @@ func runConfigSet(args []string) int {
 	fmt.Println(i18n.T("cli.written", map[string]any{"path": path}))
 	fmt.Println(strings.Join(setup.ClientLines(next), "\n"))
 	return 0
+}
+
+func flagWasSet(args []string, name string) bool {
+	prefix := name + "="
+	for _, arg := range args {
+		if arg == name || strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitCloudflareSetPairs(pairs []string) ([]string, map[string]string) {
+	cfKeyMap := map[string]string{
+		"cf-token": "cf-token", "cftoken": "cf-token", "cf_token": "cf-token",
+		"cf-protocol": "cf-protocol", "cfprotocol": "cf-protocol", "cf_protocol": "cf-protocol", "protocol": "cf-protocol",
+		"cf-proxy": "cf-proxy", "cfproxy": "cf-proxy", "cf_proxy": "cf-proxy", "proxy": "cf-proxy",
+		"bearer-token": "bearer-token", "bearertoken": "bearer-token", "bearer_token": "bearer-token",
+	}
+	cfUpdates := map[string]string{}
+	if len(pairs) == 2 && !strings.Contains(pairs[0], "=") && !strings.Contains(pairs[1], "=") {
+		if canon, ok := cfKeyMap[strings.ToLower(strings.TrimSpace(pairs[0]))]; ok {
+			cfUpdates[canon] = strings.TrimSpace(pairs[1])
+			return nil, cfUpdates
+		}
+	}
+	var rest []string
+	for _, item := range pairs {
+		if k, v, hasEq := strings.Cut(item, "="); hasEq {
+			if canon, ok := cfKeyMap[strings.ToLower(strings.TrimSpace(k))]; ok {
+				cfUpdates[canon] = strings.TrimSpace(v)
+				continue
+			}
+		}
+		rest = append(rest, item)
+	}
+	return rest, cfUpdates
+}
+
+func printCloudflareSettingsSummary(s tunnel.CloudflareSettings, generatedBearer string) {
+	if s.Token != "" {
+		fmt.Printf("  CF Tunnel ID:    %s\n", s.TunnelID)
+		fmt.Printf("  CF Tunnel Token: %s\n", tunnel.MaskSecret(s.Token))
+	} else {
+		fmt.Println("  CF Tunnel Mode:  trycloudflare (quick tunnel; set --cf-token for a fixed domain)")
+	}
+	if s.Protocol != "" {
+		fmt.Printf("  CF Protocol:     %s\n", s.Protocol)
+	}
+	if s.Proxy != "" {
+		fmt.Printf("  CF Proxy:        %s\n", tunnel.MaskProxyURL(s.Proxy))
+	}
+	if generatedBearer != "" {
+		fmt.Printf("  Bearer Token:    %s (save this; masked in future output)\n", generatedBearer)
+	} else if s.BearerToken != "" {
+		fmt.Printf("  Bearer Token:    %s\n", tunnel.MaskSecret(s.BearerToken))
+	}
 }
 
 func publicSet(args []string) bool {
@@ -437,31 +625,46 @@ func newStdioFlagSet(out io.Writer) (*flag.FlagSet, *stdioFlags) {
 }
 
 type serveFlags struct {
-	workspace  *string
-	hold       *int
-	port       *int
-	host       *string
-	stdio      *bool
-	setupUI    *bool
-	auditLog   *string
-	noAuditLog *bool
-	noSandbox  *bool
-	sandboxRO  stringSliceFlag
+	workspace   *string
+	hold        *int
+	port        *int
+	host        *string
+	stdio       *bool
+	setupUI     *bool
+	auditLog    *string
+	noAuditLog  *bool
+	noSandbox   *bool
+	sandboxRO   stringSliceFlag
+	cfToken     *string
+	protocol    *string
+	proxy       *string
+	bearerToken *string
+}
+
+type serveTunnelOpts struct {
+	CFToken     string
+	Protocol    string
+	ProxyURL    string
+	BearerToken string
 }
 
 func newServeFlagSet(out io.Writer) (*flag.FlagSet, *serveFlags) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(out)
 	fl := &serveFlags{
-		workspace:  fs.String("workspace", "", "Workspace directory bound to this server (default from config.json or ~)"),
-		hold:       fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
-		port:       fs.Int("port", 0, "HTTP listen port (default 7676)"),
-		host:       fs.String("listen-host", "", "HTTP listen host address (default from config.json)"),
-		stdio:      fs.Bool("stdio", false, "Run MCP over stdin/stdout instead of HTTP (same as 'gemini-hands stdio')"),
-		setupUI:    fs.Bool("setup", false, "Open interactive setup TUI before starting"),
-		auditLog:   fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
-		noAuditLog: fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
-		noSandbox:  fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
+		workspace:   fs.String("workspace", "", "Workspace directory bound to this server (default from config.json or ~)"),
+		hold:        fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
+		port:        fs.Int("port", 0, "HTTP listen port (default 7676)"),
+		host:        fs.String("listen-host", "", "HTTP listen host address (default from config.json)"),
+		stdio:       fs.Bool("stdio", false, "Run MCP over stdin/stdout instead of HTTP (same as 'gemini-hands stdio')"),
+		setupUI:     fs.Bool("setup", false, "Open interactive setup TUI before starting"),
+		auditLog:    fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
+		noAuditLog:  fs.Bool("no-audit-log", false, "Disable JSONL audit logging"),
+		noSandbox:   fs.Bool("no-sandbox", false, "Disable OS sandbox (macOS Seatbelt / Linux bwrap) for run_command"),
+		cfToken:     fs.String("cf-token", "", "Override Cloudflare Named Tunnel token (or env CLOUDFLARE_TUNNEL_TOKEN)"),
+		protocol:    fs.String("protocol", "", "Cloudflare transport protocol: auto, http2, or quic (or env GEMINI_HANDS_TUNNEL_PROTOCOL)"),
+		proxy:       fs.String("proxy", "", "Outbound proxy URL for cloudflared (or env GEMINI_HANDS_TUNNEL_PROXY / HTTPS_PROXY)"),
+		bearerToken: fs.String("bearer-token", "", "Static Bearer token accepted on /mcp alongside OAuth (or env GEMINI_HANDS_BEARER_TOKEN)"),
 	}
 	fs.Var(&fl.sandboxRO, "sandbox-ro", "Extra host path allowed read-only inside the sandbox (repeatable)")
 	fs.Usage = func() {
@@ -544,22 +747,46 @@ func runServe(args []string) int {
 	if *fl.host != "" {
 		cfg.ListenHost = *fl.host
 	}
-	return serveConfig(cfg, auditPath, *fl.noSandbox, sandboxRO)
+	return serveConfig(cfg, auditPath, *fl.noSandbox, sandboxRO, serveTunnelOpts{
+		CFToken:     *fl.cfToken,
+		Protocol:    *fl.protocol,
+		ProxyURL:    *fl.proxy,
+		BearerToken: *fl.bearerToken,
+	})
 }
 
-func serveConfig(cfg config.Config, auditPath string, disableSandbox bool, sandboxRO []string) int {
+func serveConfig(cfg config.Config, auditPath string, disableSandbox bool, sandboxRO []string, tunnelOpts serveTunnelOpts) int {
 	i18n.ApplyConfig(cfg.Language)
 	if live := instance.Find(&cfg); live != nil {
 		fmt.Println(instance.Format(*live))
 		printPassword()
 		return 0
 	}
-	if tunnel.NeedsFunnel(cfg) {
+	var effectiveCF tunnel.CloudflareSettings
+	if cfg.Connect == "cloudflare" {
+		var cfErr error
+		effectiveCF, cfErr = tunnel.ResolveCloudflareEffective(tunnel.PrepareOptions{
+			CFToken:  tunnelOpts.CFToken,
+			Protocol: tunnelOpts.Protocol,
+			ProxyURL: tunnelOpts.ProxyURL,
+		})
+		if cfErr != nil {
+			fmt.Fprintln(os.Stderr, cfErr)
+			return 1
+		}
+		if effectiveCF.Token != "" {
+			fmt.Println(i18n.T("cli.opening_named_tunnel", nil))
+		} else if tunnel.NeedsAutoTunnel(cfg) {
+			fmt.Println(i18n.T("cli.opening_tunnel", nil))
+		}
+	} else if tunnel.NeedsFunnel(cfg) {
 		fmt.Println(i18n.T("cli.opening_funnel", nil))
-	} else if tunnel.NeedsAutoTunnel(cfg) {
-		fmt.Println(i18n.T("cli.opening_tunnel", nil))
 	}
-	next, handle, err := tunnel.Prepare(cfg)
+	next, handle, err := tunnel.PrepareWithOptions(cfg, tunnel.PrepareOptions{
+		CFToken:  tunnelOpts.CFToken,
+		Protocol: tunnelOpts.Protocol,
+		ProxyURL: tunnelOpts.ProxyURL,
+	})
 	if err != nil {
 		if already, ok := err.(*instance.AlreadyRunning); ok {
 			fmt.Println(already.Error())
@@ -570,7 +797,13 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox bool, sandb
 		return 1
 	}
 	cfg = next
+	if handle != nil && handle.Warning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", handle.Warning)
+	}
 	if err := instance.Record(cfg); err != nil {
+		if handle != nil {
+			handle.Close()
+		}
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -590,25 +823,130 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox bool, sandb
 	if len(endpoint.MCPURLs) > 0 {
 		mcpURL = endpoint.MCPURLs[len(endpoint.MCPURLs)-1]
 	}
+	bearerToken := strings.TrimSpace(tunnelOpts.BearerToken)
+	if bearerToken == "" {
+		bearerToken = strings.TrimSpace(os.Getenv("GEMINI_HANDS_BEARER_TOKEN"))
+	}
+	if bearerToken == "" && cfg.Connect != "local" {
+		bearerToken = effectiveCF.BearerToken
+		if bearerToken == "" {
+			if loadedCF, cfErr := tunnel.LoadCloudflareSettings(); cfErr == nil {
+				bearerToken = loadedCF.BearerToken
+			}
+		}
+	}
+	if cfg.PublicBaseURL != "" {
+		printPublicEndpointBanner(os.Stdout, cfg.Connect, cfg.PublicBaseURL, endpoint.ListenHost, endpoint.ListenPort, effectiveCF)
+	}
 	fmt.Println(i18n.T("cli.listening", map[string]any{"host": endpoint.ListenHost, "port": endpoint.ListenPort}))
 	fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
 	printPassword()
-	fmt.Println(formatHTTPStartupConfig(rt.Root(), rt.SandboxMode(), auditPath, mcpURL, rt.SandboxReadOnly()...))
+	if bearerToken != "" {
+		fmt.Printf("Static Bearer:   %s (enabled alongside OAuth)\n", tunnel.MaskSecret(bearerToken))
+		fmt.Println(formatHTTPStartupWithBearer(rt.Root(), rt.SandboxMode(), auditPath, mcpURL, bearerToken, rt.SandboxReadOnly()...))
+	} else {
+		fmt.Println(formatHTTPStartupConfig(rt.Root(), rt.SandboxMode(), auditPath, mcpURL, rt.SandboxReadOnly()...))
+	}
 	owner, _ := auth.LoadOwnerToken()
 	handler := server.HandlerWith(rt, server.Options{
 		Connect: cfg.Connect, PublicBase: cfg.PublicBaseURL, ListenHost: endpoint.ListenHost,
-		ListenPort: endpoint.ListenPort, OwnerToken: owner, Workspace: cfg.Workspace,
+		ListenPort: endpoint.ListenPort, OwnerToken: owner, BearerToken: bearerToken, Workspace: cfg.Workspace,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if handle != nil {
 		defer handle.Close()
 	}
-	if err := server.Listen(ctx, rt, handler, endpoint.ListenHost, endpoint.ListenPort); err != nil {
+	serverCtx, cancelServer := context.WithCancel(ctx)
+	defer cancelServer()
+	tunnelFailed := make(chan error, 1)
+	if handle != nil && handle.Done() != nil {
+		go func() {
+			select {
+			case waitErr, ok := <-handle.Done():
+				if ok && ctx.Err() == nil {
+					tunnelFailed <- waitErr
+					cancelServer()
+				}
+			case <-serverCtx.Done():
+			}
+		}()
+	}
+	if err := server.Listen(serverCtx, rt, handler, endpoint.ListenHost, endpoint.ListenPort); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	return 0
+	select {
+	case waitErr := <-tunnelFailed:
+		if waitErr != nil {
+			fmt.Fprintf(os.Stderr, "cloudflared exited unexpectedly: %v\n", waitErr)
+		} else {
+			fmt.Fprintln(os.Stderr, "cloudflared exited unexpectedly")
+		}
+		return 1
+	default:
+		return 0
+	}
+}
+
+func formatHTTPStartupWithBearer(workspace, sandboxMode, auditPath, mcpURL, bearerToken string, sandboxRO ...string) string {
+	auditLabel := auditPath
+	if auditLabel == "" {
+		auditLabel = "disabled"
+	}
+	if sandboxMode == "" {
+		sandboxMode = "none"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Workspace: %s\n", workspace)
+	fmt.Fprintf(&b, "Sandbox:   %s\n", sandboxMode)
+	if len(sandboxRO) > 0 {
+		fmt.Fprintf(&b, "Sandbox RO: %s\n", strings.Join(sandboxRO, ", "))
+	}
+	fmt.Fprintf(&b, "Audit log: %s\n", auditLabel)
+	b.WriteString("MCP service config (mcpServers):\n")
+	b.WriteString(httpMCPConfigWithBearerJSON(mcpURL, bearerToken))
+	return b.String()
+}
+
+func printPublicEndpointBanner(w io.Writer, connect, publicURL, listenHost string, listenPort int, cf tunnel.CloudflareSettings) {
+	origin := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	if origin == "" {
+		return
+	}
+	host := ""
+	if parsed, err := url.Parse(origin); err == nil {
+		host = parsed.Hostname()
+	}
+	fmt.Fprintln(w, "================================================================")
+	switch {
+	case connect == "cloudflare" && cf.Token != "":
+		fmt.Fprintf(w, "Cloudflare Named Tunnel Ready (%s)\n", cf.TunnelID)
+	case connect == "cloudflare" && strings.Contains(strings.ToLower(host), "trycloudflare.com"):
+		fmt.Fprintln(w, "Cloudflare Quick Tunnel Ready (trycloudflare — temporary)")
+	default:
+		fmt.Fprintf(w, "Public Endpoint Ready (%s)\n", connect)
+	}
+	if host != "" {
+		fmt.Fprintf(w, "Public Domain:   %s\n", host)
+	}
+	fmt.Fprintf(w, "Public Origin:   %s\n", origin)
+	fmt.Fprintf(w, "Public MCP URL:  %s/mcp\n", origin)
+	fmt.Fprintf(w, "Web Console:     %s/web\n", origin)
+	fmt.Fprintf(w, "Local HTTP:      http://%s:%d/mcp\n", listenHost, listenPort)
+	if connect == "cloudflare" {
+		proto := cf.Protocol
+		if proto == "" {
+			proto = "auto"
+		}
+		fmt.Fprintf(w, "CF Protocol:     %s\n", proto)
+		if cf.Proxy != "" {
+			fmt.Fprintf(w, "CF Proxy:        %s\n", tunnel.MaskProxyURL(cf.Proxy))
+		} else if envProxy, envName := tunnel.ResolveEnvProxy(); envProxy != "" {
+			fmt.Fprintf(w, "CF Proxy:        %s (from %s)\n", tunnel.MaskProxyURL(envProxy), envName)
+		}
+	}
+	fmt.Fprintln(w, "================================================================")
 }
 
 func serveStdio(cfg config.Config, auditPath string, disableSandbox bool, sandboxRO []string) int {

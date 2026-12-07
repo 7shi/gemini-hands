@@ -1,9 +1,10 @@
 package tui
 
 import (
-	"os"
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/luckfu/gemini-hands/native/internal/config"
 	"github.com/luckfu/gemini-hands/native/internal/i18n"
@@ -152,29 +153,25 @@ func TestUnknownCSIDoesNotCancelHome(t *testing.T) {
 		Workspace: setup.DefaultWorkspaceText(nil), Language: "en",
 	}
 	m := NewModel(existing, false)
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	for _, msg := range []tea.Msg{
+		tea.FocusMsg{},
+		tea.BlurMsg{},
+		tea.KeyMsg{Type: tea.KeyF12},
+	} {
+		next, cmd := m.Update(msg)
+		if cmd != nil {
+			t.Fatalf("unexpected quit/cmd for non-escape message %T", msg)
+		}
+		if next.(*Model).Done() {
+			t.Fatalf("non-escape message %T cancelled home screen", msg)
+		}
 	}
-	defer reader.Close()
-	go func() {
-		_, _ = writer.Write([]byte{0x1b, '[', 'I'})
-		_ = writer.Close()
-	}()
-	key, err := readKey(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if key == "esc" {
-		t.Fatalf("focus CSI decoded as cancel: %q", key)
-	}
-	m.Key(key)
-	if m.Done() {
-		t.Fatal("unknown CSI cancelled the home screen")
-	}
-	m.Key("esc")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if !m.Done() || m.Result() != nil {
-		t.Fatal("a real escape should still leave the home screen")
+		t.Fatal("a real escape should still leave the home screen with nil result")
+	}
+	if cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatal("escape should trigger tea.Quit")
 	}
 }
 
@@ -356,19 +353,113 @@ func TestShortTerminalScrollingTracksFocus(t *testing.T) {
 	}
 }
 
-func TestFormatRawFrameUsesCRLFAndClears(t *testing.T) {
-	frame := formatRawFrame("  line1\n  line2\n  line3")
-	if !strings.HasPrefix(frame, "\033[H") {
-		t.Fatalf("expected cursor-home prefix, got %q", frame)
+func TestBubbleTeaMouseAndChineseInput(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("en")
+	m := NewModel(nil, false)
+	m.SetSize(96, 26)
+	_ = m.View()
+
+	findHit := func(zone hitZone, index int) hitBox {
+		t.Helper()
+		for _, hb := range m.hitBoxes {
+			if hb.zone == zone && hb.index == index {
+				return hb
+			}
+		}
+		t.Fatalf("missing hitbox for zone=%v index=%d in:\n%s", zone, index, plain(m.View()))
+		return hitBox{}
 	}
-	if !strings.HasSuffix(frame, "\033[K\033[J") {
-		t.Fatalf("expected clear-EOL + clear-below suffix without trailing newline, got %q", frame)
+
+	// Click "中文" radio option.
+	zhBox := findHit(zoneLang, 0)
+	_, _ = m.Update(tea.MouseMsg{X: zhBox.x0 + 2, Y: zhBox.y0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.language != "zh" {
+		t.Fatalf("expected click on 中文 to switch language to zh, got %q", m.language)
 	}
-	if strings.HasSuffix(frame, "\r\n\033[J") || strings.Contains(strings.ReplaceAll(frame, "\r\n", ""), "\n") {
-		t.Fatalf("raw frame must never emit bare LF or trailing CRLF: %q", frame)
+	_ = m.View()
+
+	// Click "Cloudflare" mode radio option.
+	cfBox := findHit(zoneMode, 2)
+	_, _ = m.Update(tea.MouseMsg{X: cfBox.x0 + 2, Y: cfBox.y0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.modeName() != "cloudflare" {
+		t.Fatalf("expected click on cloudflare mode, got %q", m.modeName())
 	}
-	if count := strings.Count(frame, "\033[K\r\n"); count != 2 {
-		t.Fatalf("expected 2 CRLF separators, got %d in %q", count, frame)
+	_ = m.View()
+
+	// Click workspace input and type CJK characters (multi-rune IME batch).
+	wsBox := findHit(zoneField, 1)
+	_, _ = m.Update(tea.MouseMsg{X: wsBox.x0 + 2, Y: wsBox.y0 + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.focus != 3 {
+		t.Fatalf("expected click on workspace field to focus 3, got %d", m.focus)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/tmp/中文工作区")})
+	if got := m.inputs[1].Value(); got != "/tmp/中文工作区" {
+		t.Fatalf("unexpected CJK workspace input %q", got)
+	}
+
+	// Test mouse wheel down/up scrolling.
+	_, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	_ = m.View()
+	if m.scrollTop == 0 {
+		t.Fatalf("expected mouse wheel down to scroll viewport")
+	}
+	_, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp, Action: tea.MouseActionPress})
+	_ = m.View()
+
+	// Click "Save only" button (button index 1) and check Done screen.
+	saveOnlyBox := findHit(zoneButton, 1)
+	_, cmd := m.Update(tea.MouseMsg{X: saveOnlyBox.x0 + 1, Y: saveOnlyBox.y0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if cmd != nil || m.Done() {
+		t.Fatalf("Save only should push Done screen, not quit")
+	}
+	doneView := plain(m.View())
+	if !strings.Contains(doneView, "启动服务") || !strings.Contains(doneView, "完成") {
+		t.Fatalf("expected Chinese Done screen, got:\n%s", doneView)
+	}
+
+	// Click "Done" button (index 1) on Done screen to finish.
+	doneBtn := findHit(zoneButton, 1)
+	_, cmd = m.Update(tea.MouseMsg{X: doneBtn.x0 + 1, Y: doneBtn.y0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !m.Done() || cmd == nil || m.Result() == nil || m.Result().Start {
+		t.Fatalf("clicking Done should exit without starting: done=%v result=%#v", m.Done(), m.Result())
+	}
+}
+
+func TestBubbleTeaEscOnRealPipeDoesNotHang(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("en")
+	m := NewModel(nil, false)
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.Done() || m.Result() != nil {
+		t.Fatalf("Esc on initial form should cancel cleanly")
+	}
+	if cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatalf("Esc should return tea.Quit cmd")
+	}
+}
+
+func TestFormFieldWidthWithCJK(t *testing.T) {
+	t.Setenv("GEMINI_HANDS_HOME", t.TempDir())
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("zh")
+	m := NewModel(nil, false)
+	m.inputs[1].SetValue("/Users/测试用户/非常长的中文工作目录/子目录一/子目录二/gemini-hands-project")
+	m.inputs[1].CursorEnd()
+	m.focus = 3
+	m.syncFocus()
+
+	for _, width := range []int{44, 80, 120} {
+		m.SetSize(width, 28)
+		view := m.View()
+		for i, line := range strings.Split(view, "\n") {
+			if got := visibleWidth(line); got > width {
+				t.Fatalf("CJK form width=%d line %d overflowed: got %d > %d: %q\n%s", width, i, got, width, plain(line), plain(view))
+			}
+		}
 	}
 }
 

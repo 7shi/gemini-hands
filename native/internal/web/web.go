@@ -123,18 +123,32 @@ func (g *Gate) page(w http.ResponseWriter, r *http.Request) {
 		if len(sid) > 12 {
 			sid = sid[:12]
 		}
-		approvals.WriteString("<div><strong>" + html.EscapeString(item.ID) + "</strong> (" + html.EscapeString(sid) + ") — " +
-			html.EscapeString(item.Reason) + "<pre>" + html.EscapeString(item.Command) + "</pre>" +
-			"<form method='post' action='/web/approve'><input type='hidden' name='approval_id' value='" + html.EscapeString(item.ID) +
-			"'><button>" + html.EscapeString(i18n.T("web.approve", nil)) + "</button></form></div>")
+		approvals.WriteString("<div style='margin:8px 0;padding:8px;border:1px solid #d99;background:#fff8f8'><strong>" + html.EscapeString(item.ID) + "</strong> (" + html.EscapeString(sid) + ") — " +
+			html.EscapeString(item.Reason) + "<pre style='margin:6px 0'>" + html.EscapeString(item.Command) + "</pre>" +
+			"<form method='post' action='/web/approve' style='display:inline;margin-right:8px'><input type='hidden' name='approval_id' value='" + html.EscapeString(item.ID) +
+			"'><button>" + html.EscapeString(i18n.T("web.approve", nil)) + "</button></form>" +
+			"<form method='post' action='/web/deny' style='display:inline'><input type='hidden' name='approval_id' value='" + html.EscapeString(item.ID) +
+			"'><button>" + html.EscapeString(i18n.T("web.deny", nil)) + "</button></form></div>")
 	}
 	pending := "<p>" + html.EscapeString(i18n.T("web.no_approvals", nil)) + "</p>"
 	if approvals.Len() > 0 {
 		pending = "<h2>" + html.EscapeString(i18n.T("web.approvals", nil)) + "</h2>" + approvals.String()
 	}
+	var kills strings.Builder
+	for _, task := range g.rt.RunningTasks() {
+		kills.WriteString("<form method='post' action='/web/kill'><input type='hidden' name='task_id' value='" + html.EscapeString(task.ID) +
+			"'><button>" + html.EscapeString(i18n.T("web.stop", map[string]any{"task": task.ID})) + "</button> " + html.EscapeString(task.Command) + "</form>")
+	}
+	running := "<p>" + html.EscapeString(i18n.T("web.idle", nil)) + "</p>"
+	if kills.Len() > 0 {
+		running = kills.String()
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte("<!doctype html><meta charset=utf-8><title>Gemini Hands</title><h1>" +
-		html.EscapeString(i18n.T("web.title", nil)) + "</h1>" + pending +
+	_, _ = w.Write([]byte("<!doctype html><meta charset=utf-8><title>Gemini Hands</title>" +
+		"<style>body{font:14px sans-serif;margin:24px}table{border-collapse:collapse;width:100%}" +
+		"td,th{border-bottom:1px solid #ddd;text-align:left;vertical-align:top;padding:6px}" +
+		"pre{white-space:pre-wrap;margin:0;word-break:break-word}</style>" +
+		"<h1>" + html.EscapeString(i18n.T("web.title", nil)) + "</h1>" + pending + running +
 		"<table><tr><th>" + html.EscapeString(i18n.T("web.time", nil)) + "</th><th>" + html.EscapeString(i18n.T("web.session", nil)) +
 		"</th><th>" + html.EscapeString(i18n.T("web.tool", nil)) + "</th><th>" + html.EscapeString(i18n.T("web.args", nil)) +
 		"</th><th>" + html.EscapeString(i18n.T("web.result", nil)) + "</th><th>" + html.EscapeString(i18n.T("web.output", nil)) +
