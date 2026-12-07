@@ -120,6 +120,9 @@ func TestLoadPythonOAuthJSON(t *testing.T) {
 	if !ok || client.Name != "Gemini" || len(client.Redirects) != 2 {
 		t.Fatalf("python client dropped: %+v ok=%v", client, ok)
 	}
+	if client.AuthMethod != "none" || client.Secret != "" {
+		t.Fatalf("public python client %+v", client)
+	}
 	if !p.ValidAccess("access-1") {
 		t.Fatal("float expires_at access token was not loaded")
 	}
@@ -146,6 +149,30 @@ func TestLoadPythonOAuthJSON(t *testing.T) {
 	again := New("owner-password-ok", "https://space.example", broken, nil)
 	if _, ok := again.Client("keep-me"); !ok {
 		t.Fatal("invalid token section dropped the clients")
+	}
+}
+
+func TestLoadPythonConfidentialClient(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "oauth.json")
+	const fixture = `{
+  "clients": {
+    "manual": {
+      "client_id": "manual",
+      "client_name": "Gemini",
+      "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp"],
+      "token_endpoint_auth_method": "client_secret_basic",
+      "client_secret": "stored-secret"
+    }
+  }
+}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New("owner-password-ok", "https://space.example", path, nil)
+	client, ok := p.Client("manual")
+	if !ok || client.AuthMethod != "client_secret_basic" || client.Secret != "stored-secret" {
+		t.Fatalf("confidential client %+v ok=%v", client, ok)
 	}
 }
 

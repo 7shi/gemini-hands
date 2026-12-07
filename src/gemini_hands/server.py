@@ -17,6 +17,7 @@ from gemini_hands.branding import TITLE, mount_icons, server_icons
 from gemini_hands.config import Config, Endpoint, config_dir, resolve_endpoint
 from gemini_hands.oauth_provider import OwnerOAuthProvider
 from gemini_hands.runtime import Runtime
+from gemini_hands.token_auth import BasicClientFormMiddleware
 from gemini_hands.tools import _read_only, finish_tool, instructions, mount_tools
 from gemini_hands.web import WebGate, mount_approval, mount_web
 
@@ -144,6 +145,10 @@ def http_app(
         ),
         host=endpoint.listen_host,
     )
+    # The MCP SDK reads client_id from the form even for HTTP Basic. Gemini Web
+    # sends Basic and omits client_id from the body; copy those credentials in
+    # before the SDK authenticator runs.
+    app.add_middleware(BasicClientFormMiddleware)
     return app, endpoint, runtime
 
 

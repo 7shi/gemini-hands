@@ -229,6 +229,10 @@ For clients on this computer. No OAuth. Use it for the Gemini app, debugging, or
 4. Gemini on the web must use the hostname printed **this** start.
 5. If you already have a named host, put `https://space.your.domain` in config and the server will not open trycloudflare.
 
+A Named Tunnel that forwards HTTPS to `http://127.0.0.1:7676` still sends the public hostname in `Host`. The Go server listens on loopback, and the MCP SDK answers a non-loopback Host on that connection with HTTP 403. Putting the public origin in config (this step) allowlists that hostname and port 443 only; every other non-loopback Host is still rejected. The Python server already allowlists the same hostname.
+
+To leave the SDK check untouched, in Cloudflare Zero Trust edit the published application route, open Additional application settings → HTTP Settings, and set **HTTP Host Header** to `127.0.0.1:7676` (the origin port). Keep the public hostname and the origin service as they are.
+
 ### public
 
 Nginx / Caddy / a cloud load balancer already terminates TLS. Gemini Hands listens on `0.0.0.0:<port>`. Config holds the HTTPS origin that already opens in a browser, without `/mcp`.
@@ -427,6 +431,9 @@ If the preferred port is taken by something else, the next 30 ports are tried an
 | Gemini asks for Client ID / Secret | Dynamic registration failed. Check `POST /register` in the server log, that the process is up, and that the tunnel hostname is allowed |
 | Authorize page: what to paste? | `gemini-hands password`, or the `Owner password:` line from `serve` |
 | 401 after approve | A second connector on the same hostname, or a trycloudflare host that already rotated |
+| POST /token is 400 after the password | The token request used HTTP Basic and left `client_id` out of the form. Both servers accept that. Go also accepts the id and secret in the form for either method. On Python, form-body works for a public client and `client_secret_post`; `client_secret_basic` still requires the Basic header |
+| POST /mcp is 403 through a named tunnel | The origin is loopback and `Host` is the public name. Set that origin in config, or set the tunnel HTTP Host Header to `127.0.0.1:<port>` |
+| Connected, but no tools | In Gemini Web, select this connected app in the chat |
 | `url` is only `http://127.0.0.1` | Remote mode has not started, or the tunnel is still coming up |
 | Tailscale Funnel failed | Installed and signed in? Funnel / HTTPS certs on? On `PATH`? See `~/.gemini-hands/tailscale.log` |
 | tailscale / cloudflared not found | That mode needs the binary. Install it, then `serve` again. Nothing is auto-installed |

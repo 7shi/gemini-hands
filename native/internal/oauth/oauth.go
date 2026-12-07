@@ -40,10 +40,15 @@ var allowedHosts = map[string]struct{}{
 }
 
 // Client is a dynamically registered OAuth client.
+// Secret is empty for a public client (token_endpoint_auth_method "none").
+// A confidential client stores the secret issued at registration; the token
+// endpoint accepts it from HTTP Basic or the form body.
 type Client struct {
-	ID        string   `json:"client_id"`
-	Name      string   `json:"client_name,omitempty"`
-	Redirects []string `json:"redirect_uris"`
+	ID         string   `json:"client_id"`
+	Name       string   `json:"client_name,omitempty"`
+	Redirects  []string `json:"redirect_uris"`
+	AuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	Secret     string   `json:"client_secret,omitempty"`
 }
 
 // Code is a one-time authorization code.
@@ -498,6 +503,12 @@ func decodeClient(id string, blob json.RawMessage) (Client, bool) {
 	}
 	if value, ok := loose["client_name"].(string); ok {
 		client.Name = value
+	}
+	if value, ok := loose["token_endpoint_auth_method"].(string); ok {
+		client.AuthMethod = value
+	}
+	if value, ok := loose["client_secret"].(string); ok {
+		client.Secret = value
 	}
 	switch uris := loose["redirect_uris"].(type) {
 	case []any:

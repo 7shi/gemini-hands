@@ -124,7 +124,7 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		serveMCP(stream, w, r)
+		serveMCP(stream, opt.PublicBase, w, r)
 	})
 	mux.HandleFunc("/mcp/", func(w http.ResponseWriter, r *http.Request) {
 		if remote && !bearerOK(r, provider) {
@@ -132,7 +132,7 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		serveMCP(stream, w, r)
+		serveMCP(stream, opt.PublicBase, w, r)
 	})
 	return mux
 }
@@ -148,13 +148,20 @@ func bearerOK(r *http.Request, provider *oauth.Provider) bool {
 	return provider.ValidAccess(strings.TrimPrefix(header, "Bearer "))
 }
 
-func serveMCP(stream http.Handler, w http.ResponseWriter, r *http.Request) {
+func serveMCP(stream http.Handler, publicBase string, w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/mcp")
 	if r2.URL.Path == "" {
 		r2.URL.Path = "/"
 	}
 	r2.URL.RawPath = ""
+	// The Go MCP SDK rejects a non-loopback Host on a loopback connection.
+	// A named tunnel keeps that connection on loopback and sends the public
+	// hostname. Rewrite only that configured hostname so every other Host
+	// still fails the SDK check.
+	if loopbackRequest(r2) && publicHostAllowed(r2.Host, publicBase) {
+		r2.Host = "127.0.0.1"
+	}
 	stream.ServeHTTP(w, r2)
 }
 

@@ -1,6 +1,8 @@
 package oauth
 
 import (
+	"crypto/hmac"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,12 +13,16 @@ import (
 )
 
 const (
-	corsHeaders   = "Content-Type, MCP-Protocol-Version"
+	corsHeaders   = "Authorization, Content-Type, MCP-Protocol-Version"
 	corsRegister  = "POST, OPTIONS"
 	corsToken     = "POST, OPTIONS"
 	corsAuthorize = "GET, POST, OPTIONS"
 	corsMetadata  = "GET, POST, OPTIONS"
 )
+
+// clientAuthMethods are the token-endpoint authentication methods this server
+// implements. Metadata advertises exactly this set. Registration rejects anything else.
+var clientAuthMethods = []string{"client_secret_basic", "client_secret_post", "none"}
 
 // Routes mounts the authorization server and approval form.
 func (p *Provider) Routes(mux *http.ServeMux, resource string) {
@@ -31,6 +37,7 @@ func (p *Provider) Routes(mux *http.ServeMux, resource string) {
 			"token_endpoint": base + "/token", "registration_endpoint": base + "/register",
 			"response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"},
 			"code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"gemini-hands"},
+			"token_endpoint_auth_methods_supported": clientAuthMethods,
 		})
 	}
 	resourceDoc := func(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +91,20 @@ func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, http.StatusBadRequest, "invalid_client_metadata", "body is not JSON")
 		return
 	}
-	client := Client{ID: body.ClientID, Name: body.ClientName, Redirects: body.RedirectURIs}
+	method := body.TokenEndpointAuthMethod
+	switch method {
+	case "":
+		// Same default as the Python MCP SDK's registration handler.
+		method = "client_secret_post"
+	case "none", "client_secret_post", "client_secret_basic":
+	default:
+		oauthErr(w, http.StatusBadRequest, "invalid_client_metadata", "token_endpoint_auth_method is not supported")
+		return
+	}
+	client := Client{ID: body.ClientID, Name: body.ClientName, Redirects: body.RedirectURIs, AuthMethod: method}
+	if method != "none" {
+		client.Secret = secret(32)
+	}
 	stored, err := p.Register(client)
 	if err != nil {
 		if oe, ok := err.(*Error); ok {
@@ -101,10 +121,6 @@ func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
 	responses := body.ResponseTypes
 	if len(responses) == 0 {
 		responses = []string{"code"}
-	}
-	method := body.TokenEndpointAuthMethod
-	if method == "" {
-		method = "client_secret_post"
 	}
 	redirects := stored.Redirects
 	if redirects == nil {
@@ -125,7 +141,7 @@ func (p *Provider) register(w http.ResponseWriter, r *http.Request) {
 		payload["scope"] = body.Scope
 	}
 	if method != "none" {
-		payload["client_secret"] = secret(32)
+		payload["client_secret"] = stored.Secret
 		payload["client_secret_expires_at"] = 0
 	}
 	writeJSONCode(w, http.StatusCreated, payload)
@@ -238,31 +254,130 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	values, _ := url.ParseQuery(string(body))
-	if strings.Contains(r.Header.Get("Content-Type"), "json") {
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
 		var raw map[string]string
 		_ = json.Unmarshal(body, &raw)
 		for k, v := range raw {
 			values.Set(k, v)
 		}
 	}
+	clientID, clientSecret, err := clientCredentials(r, values)
+	if err != nil {
+		writeTokenError(w, err)
+		return
+	}
+	if _, err := p.authenticateClient(clientID, clientSecret); err != nil {
+		writeTokenError(w, err)
+		return
+	}
 	switch values.Get("grant_type") {
 	case "authorization_code":
-		issued, err := p.ExchangeCode(values.Get("client_id"), values.Get("code"), values.Get("code_verifier"))
+		issued, err := p.ExchangeCode(clientID, values.Get("code"), values.Get("code_verifier"))
 		if err != nil {
-			oauthErr(w, http.StatusBadRequest, "invalid_grant", err.Error())
+			writeTokenError(w, err)
 			return
 		}
 		writeJSON(w, issued)
 	case "refresh_token":
-		issued, err := p.ExchangeRefresh(values.Get("client_id"), values.Get("refresh_token"), strings.Fields(values.Get("scope")))
+		issued, err := p.ExchangeRefresh(clientID, values.Get("refresh_token"), strings.Fields(values.Get("scope")))
 		if err != nil {
-			oauthErr(w, http.StatusBadRequest, "invalid_grant", err.Error())
+			writeTokenError(w, err)
 			return
 		}
 		writeJSON(w, issued)
 	default:
 		oauthErr(w, http.StatusBadRequest, "unsupported_grant_type", values.Get("grant_type"))
 	}
+}
+
+// clientCredentials reads the client id and secret from the form body, HTTP
+// Basic, or both. Gemini Web sends Basic and omits client_id from the body;
+// other clients send client_secret_post. When both are present they must agree.
+// RFC 6749 §2.3.1 percent-encodes the Basic user-id and password.
+func clientCredentials(r *http.Request, form url.Values) (string, string, *Error) {
+	formID := form.Get("client_id")
+	formSecret := form.Get("client_secret")
+	basicID, basicSecret, basic, malformed := parseBasic(r)
+	if malformed {
+		return "", "", &Error{"invalid_client", "Authorization header is not valid HTTP Basic"}
+	}
+	if basic {
+		if formID != "" && formID != basicID {
+			return "", "", &Error{"invalid_request", "client_id does not match HTTP Basic"}
+		}
+		if formSecret != "" && formSecret != basicSecret {
+			return "", "", &Error{"invalid_request", "client_secret does not match HTTP Basic"}
+		}
+		if formID == "" {
+			formID = basicID
+		}
+		if formSecret == "" {
+			formSecret = basicSecret
+		}
+	}
+	if formID == "" {
+		return "", "", &Error{"invalid_request", "client_id is required"}
+	}
+	return formID, formSecret, nil
+}
+
+func parseBasic(r *http.Request) (id, secret string, present, malformed bool) {
+	header := strings.TrimSpace(r.Header.Get("Authorization"))
+	if header == "" {
+		return "", "", false, false
+	}
+	scheme, rest, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return "", "", false, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest))
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(rest))
+	}
+	if err != nil {
+		return "", "", true, true
+	}
+	user, pass, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return "", "", true, true
+	}
+	user, errUser := url.QueryUnescape(user)
+	pass, errPass := url.QueryUnescape(pass)
+	if errUser != nil || errPass != nil {
+		return "", "", true, true
+	}
+	return user, pass, true, false
+}
+
+// authenticateClient checks a confidential client's secret. Public clients
+// (method none, or a client stored before secrets were persisted) have no secret.
+// A confidential method with no stored secret is rejected: nothing would be checked.
+func (p *Provider) authenticateClient(id, secret string) (Client, *Error) {
+	client, ok := p.Client(id)
+	if !ok {
+		return Client{}, &Error{"invalid_client", "Client authentication failed"}
+	}
+	if client.AuthMethod != "" && client.AuthMethod != "none" && client.Secret == "" {
+		return Client{}, &Error{"invalid_client", "Client authentication failed"}
+	}
+	if client.Secret != "" && !hmac.Equal([]byte(client.Secret), []byte(secret)) {
+		return Client{}, &Error{"invalid_client", "Client authentication failed"}
+	}
+	return client, nil
+}
+
+func writeTokenError(w http.ResponseWriter, err error) {
+	oe, ok := err.(*Error)
+	if !ok {
+		oauthErr(w, http.StatusBadRequest, "invalid_grant", err.Error())
+		return
+	}
+	status := http.StatusBadRequest
+	if oe.Code == "invalid_client" {
+		status = http.StatusUnauthorized
+		w.Header().Set("WWW-Authenticate", `Basic realm="gemini-hands"`)
+	}
+	oauthErr(w, status, oe.Code, oe.Description)
 }
 
 func (p *Provider) approveHTTP(w http.ResponseWriter, r *http.Request) {

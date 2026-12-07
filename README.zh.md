@@ -229,6 +229,10 @@ Gemini Hands 始终只监听本机（`public` 听 `0.0.0.0`）。远程接法把
 4. 网页版 Gemini 必须用**这次启动打印的**主机名。
 5. 已有固定域名时，把 `https://space.你的域名` 写入配置，服务不会再开 trycloudflare。
 
+Named Tunnel 把 HTTPS 转到 `http://127.0.0.1:7676` 时，`Host` 仍是公网主机名。Go 服务听在回环地址上，MCP SDK 对这种连接上的非回环 Host 返回 HTTP 403。把公网根地址写入配置（本步）后，只放行这个主机名和 443 端口，其它非回环 Host 仍然拒绝。Python 服务本来就会放行配置里的这个主机名。
+
+若要保持 SDK 的原检查不变：在 Cloudflare Zero Trust 里编辑这条已发布的应用路由，打开 Additional application settings → HTTP Settings，把 **HTTP Host Header** 设为 `127.0.0.1:7676`（源站端口）。公网主机名和源站地址不要改。
+
 ### public
 
 前面已经有 Nginx / Caddy / 云负载均衡终止 TLS。Gemini Hands 听 `0.0.0.0:<端口>`。配置里填浏览器已经能打开的 https 根地址，不要带 `/mcp`。
@@ -427,6 +431,9 @@ MCP `initialize` 会带上 `title` 和 `icons`。网页版 Gemini 自定义应�
 | Gemini 要填 Client ID / Secret | 动态注册失败。看日志 `POST /register`，确认服务在跑、隧道通、回调主机名被允许 |
 | 授权页不知道填什么 | `gemini-hands password`，或启动日志 `Owner password:` /「主人密码:」 |
 | 授权后 401 | 同一主机名下挂了第二个 Connector，或 trycloudflare 主机名已经变了 |
+| 批准后 POST /token 返回 400 | 令牌请求用了 HTTP Basic，表单里没有 `client_id`。两个服务都接受这种请求。Go 还接受把 id 和 secret 放在表单里，两种机密客户端方法都可以。Python 上，公开客户端和 `client_secret_post` 可以用表单；`client_secret_basic` 仍必须带 Basic 头 |
+| 命名隧道下 POST /mcp 返回 403 | 源站在回环地址，`Host` 却是公网主机名。把该根地址写入配置，或把隧道的 HTTP Host Header 设为 `127.0.0.1:<端口>` |
+| 已连接但没有工具 | 在网页版 Gemini 的对话里显式选中这个已连接的应用 |
 | `url` 只有 `http://127.0.0.1` | 远程接法还没启动，或还在申请隧道 |
 | Tailscale Funnel 失败 | 已安装并登录？后台 Funnel / HTTPS 证书打开了？在 PATH 里？看 `~/.gemini-hands/tailscale.log` |
 | 未找到 tailscale / cloudflared | 选了对应接法但没装工具。装好后再 `serve`。不会代为安装 |
